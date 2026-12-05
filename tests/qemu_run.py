@@ -118,6 +118,15 @@ def scenario(t):
     # task that prints deadlocks (the heartbeat check below would hang).
     t.send("crash lock", wait_prompt=False)
     ok &= t.expect(r"online \(restarts=4\)", 15)
+
+    # Isolation: an unprivileged task must not be able to write kernel
+    # memory, touch system registers, or get the kernel to do either.
+    t.send("crash wild", wait_prompt=False)
+    ok &= t.expect(r"online \(restarts=5\)", 15)
+    t.send("crash periph", wait_prompt=False)
+    ok &= t.expect(r"online \(restarts=6\)", 15)
+    t.send("crash svc", wait_prompt=False)
+    ok &= t.expect(r"online \(restarts=7\)", 15)
     ok &= t.send("trace faults")   # before the 256-entry ring wraps
 
     # Timed waits on semaphore, queue and mutex (incl. PI on timeout).
@@ -139,7 +148,7 @@ def scenario(t):
 
 CHECKS = [
     ("kernel boots",               r"Starting scheduler"),
-    ("shell banner",               r"NexusRTOS Shell v1\.2\.0"),
+    ("shell banner",               r"NexusRTOS Shell v1\.3\.0"),
     ("heartbeat task runs",        r"\[heartbeat\] tick 2"),
     ("producer sends",             r"\[producer \] sent: msg#2"),
     ("consumer receives",          r"\[consumer \] recv: msg#1"),
@@ -151,7 +160,7 @@ CHECKS = [
     ("MPU catches stack overflow", r"MPU stack guard hit at 0x2000"),
     ("UsageFault: undefined instr", r"USAGE fault in task 'stress'.*undefined"),
     ("UsageFault: divide by zero", r"USAGE fault in task 'stress'.*divide by zero"),
-    ("restart #4 from entry",      r"auto-restarted \(crash #4\)"),
+    ("restart #7 from entry",      r"auto-restarted \(crash #7\)"),
     ("crash frees held mutex",     r"released 1 mutex held by 'stress'"),
     ("no deadlock after lock crash", r"crash #4\)[\s\S]*\[heartbeat\] tick"),
     ("trace: mutex release event", r"MTX_RLS\s+stress"),
@@ -163,9 +172,22 @@ CHECKS = [
     ("mutex lock times out",       r"mutex lock  held,   50 ms : TIMEOUT after 5\d ms"),
     ("PI boost, dropped on timeout", r"'stress' 1 -> 4 while we waited, back to 1"),
     ("mutex handed over on unlock", r"mutex lock  held, 1000 ms : OK "),
-    ("fault log: 4 records",       r"\(4 faults recorded\)"),
+    ("fault log: 7 records",       r"\(7 faults recorded\)"),
+    ("ps: app tasks run as user",  r"^1   heartbeat         2  \w+\s+\d+%\s+\d+\s+user$"),
+    ("ps: shell stays privileged", r"^5   shell             4  \w+\s+\d+%\s+\d+\s+priv$"),
+    ("mpu: flash region read-only", r"^Region 0: RBAR=0x00000000 .*read-only"),
+    ("mpu: stack region rw + XN",  r"^Region 4: RBAR=0x2000\w+ .*2048 B  read/write  XN"),
+    ("isolation: kernel write blocked",
+     r"MPU fault in task 'stress' \(id=6\): data access violation\n"
+     r"\[FAULT\] PC=0x0000\w{4} addr=0x200000\w\w"),
+    ("isolation: peripheral access blocked",
+     r"MPU fault in task 'stress' \(id=6\): data access violation\n"
+     r"\[FAULT\] PC=0x0000\w{4} addr=0x4000c000"),
+    ("isolation: bad syscall pointer rejected",
+     r"SYSCALL fault in task 'stress' \(id=6\): svc #3 rejected, buffer outside"),
+
     ("fault log: UDF has real PC", r"USAGE\s+6\s+0x0000[0-9a-f]{4}(?<!0x00000000)"),
-    ("ps: stress shows 4 faults",  r"^6   stress            1  \w+\s+\d+%\s+4$"),
+    ("ps: stress shows 7 faults",  r"^6   stress            1  \w+\s+\d+%\s+7\s+user$"),
     ("trace: restart events",      r"RESTART\s+stress"),
     ("unknown cmd handled",        r"unknown command 'bogus'"),
     ("reboot brings system back",  r"Rebooting\.\.\.[\s\S]*Initializing kernel"),

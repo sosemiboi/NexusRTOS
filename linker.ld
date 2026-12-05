@@ -45,6 +45,19 @@ SECTIONS
     {
         . = ALIGN(4);
         _sbss = .;
+        /* Kernel objects reachable from user tasks (KOBJ_* in syscall.h).
+         * The syscall layer accepts only pointers inside these ranges, at
+         * a whole-object offset. */
+        . = ALIGN(4);
+        __kobj_mutex_start = .;
+        KEEP(*(.bss.kobj.mutex))
+        __kobj_mutex_end = .;
+        __kobj_sem_start = .;
+        KEEP(*(.bss.kobj.sem))
+        __kobj_sem_end = .;
+        __kobj_mq_start = .;
+        KEEP(*(.bss.kobj.mq))
+        __kobj_mq_end = .;
         *(.bss)
         *(.bss*)
         *(COMMON)

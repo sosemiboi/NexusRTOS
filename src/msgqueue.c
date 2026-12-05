@@ -28,35 +28,25 @@ void mq_init(msgqueue_t *mq, void *buffer, uint32_t msg_size,
     mq->recv_wait = NULL;
 }
 
-/* Block on `q` for at most what is left of `timeout` (measured from
- * `start`).  Returns 0 if the caller should give up.  IRQs masked on entry
- * and on return; re-enabled while we sleep. */
-static int wait_slot(tcb_t **q, uint32_t start, uint32_t timeout,
-                     uint32_t *key) {
-    uint32_t left = OS_WAIT_FOREVER;
-    if (timeout != OS_WAIT_FOREVER) {
-        uint32_t used = os_get_ticks() - start;
-        if (used >= timeout)
-            return 0;
-        left = timeout - used;
-    }
-    os_block_current_timeout(q, left);
-    irq_restore(*key);
-    trigger_pendsv();
-    *key = irq_save();
-    return 1;
-}
-
-int mq_send_timeout(msgqueue_t *mq, const void *msg, uint32_t timeout) {
-    uint32_t start = os_get_ticks();
+/*
+ * One attempt each.  OS_OK on success; if the queue is full (empty) the
+ * caller either gets OS_ERR_TIMEOUT (timeout == OS_NO_WAIT) or is put to
+ * sleep for up to `timeout` ticks and gets OS_BLOCKED, after which it must
+ * simply try again with whatever time is left: unlike a semaphore, a slot
+ * is not reserved for the task that is woken.
+ */
+int mq_try_send(msgqueue_t *mq, const void *msg, uint32_t timeout) {
     uint32_t key = irq_save();
 
-    /* `while`, not `if`: another sender may refill the slot before we run */
-    while (mq->count >= mq->capacity) {
-        if (!wait_slot(&mq->send_wait, start, timeout, &key)) {
+    if (mq->count >= mq->capacity) {
+        if (timeout == OS_NO_WAIT) {
             irq_restore(key);
             return OS_ERR_TIMEOUT;
         }
+        os_block_current_timeout(&mq->send_wait, timeout);
+        irq_restore(key);
+        trigger_pendsv();
+        return OS_BLOCKED;
     }
 
     mem_copy(mq->buffer + mq->tail * mq->msg_size, msg, mq->msg_size);
@@ -72,15 +62,18 @@ int mq_send_timeout(msgqueue_t *mq, const void *msg, uint32_t timeout) {
     return OS_OK;
 }
 
-int mq_recv_timeout(msgqueue_t *mq, void *msg, uint32_t timeout) {
-    uint32_t start = os_get_ticks();
+int mq_try_recv(msgqueue_t *mq, void *msg, uint32_t timeout) {
     uint32_t key = irq_save();
 
-    while (mq->count == 0) {
-        if (!wait_slot(&mq->recv_wait, start, timeout, &key)) {
+    if (mq->count == 0) {
+        if (timeout == OS_NO_WAIT) {
             irq_restore(key);
             return OS_ERR_TIMEOUT;
         }
+        os_block_current_timeout(&mq->recv_wait, timeout);
+        irq_restore(key);
+        trigger_pendsv();
+        return OS_BLOCKED;
     }
 
     mem_copy(msg, mq->buffer + mq->head * mq->msg_size, mq->msg_size);
@@ -94,6 +87,27 @@ int mq_recv_timeout(msgqueue_t *mq, void *msg, uint32_t timeout) {
     irq_restore(key);
     trigger_pendsv();
     return OS_OK;
+}
+
+/* `for` loop, not one try: another task may take the slot before we run. */
+int mq_send_timeout(msgqueue_t *mq, const void *msg, uint32_t timeout) {
+    uint32_t start = os_get_ticks();
+    for (;;) {
+        int r = mq_try_send(mq, msg,
+                            os_ticks_left(start, timeout, os_get_ticks()));
+        if (r != OS_BLOCKED)
+            return r;
+    }
+}
+
+int mq_recv_timeout(msgqueue_t *mq, void *msg, uint32_t timeout) {
+    uint32_t start = os_get_ticks();
+    for (;;) {
+        int r = mq_try_recv(mq, msg,
+                            os_ticks_left(start, timeout, os_get_ticks()));
+        if (r != OS_BLOCKED)
+            return r;
+    }
 }
 
 int mq_send(msgqueue_t *mq, const void *msg) {

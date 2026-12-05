@@ -23,5 +23,8 @@ typedef struct {
 void mq_init(msgqueue_t *mq, void *buffer, uint32_t msg_size, uint32_t capacity);
 int  mq_send(msgqueue_t *mq, const void *msg);
 int  mq_recv(msgqueue_t *mq, void *msg);
+/* OS_OK, or OS_ERR_TIMEOUT if the queue stayed full / empty. */
+int  mq_send_timeout(msgqueue_t *mq, const void *msg, uint32_t timeout);
+int  mq_recv_timeout(msgqueue_t *mq, void *msg, uint32_t timeout);
 
 #endif

@@ -80,7 +80,13 @@ static void record_fault(uint8_t task_id, uint8_t type, uint32_t pc,
 /* Called with IRQs masked, for a task that is NOT executing right now. */
 void fault_recover_task(tcb_t *t) {
     t->fault_pending = FAULT_NONE;
-    os_ready_queue_remove(t);
+
+    /* Free what the dead context held: a lock taken before the crash
+     * would otherwise block every task that needs it, forever. */
+    uint32_t freed = os_task_detach(t);
+    if (freed)
+        uart_printf("[FAULT] released %u mutex%s held by '%s'\r\n",
+                    freed, freed == 1 ? "" : "es", t->name);
 
     if (t->restartable && t->entry_func != NULL) {
         t->fault_count++;

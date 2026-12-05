@@ -112,6 +112,10 @@ int os_task_create(task_func_t func, void *arg, uint8_t priority,
     tcb->base_priority  = priority;
     tcb->delay_ticks    = 0;
     tcb->next           = NULL;
+    tcb->wait_q         = NULL;
+    tcb->wait_mutex     = NULL;
+    tcb->owned          = NULL;
+    tcb->timed_out      = 0;
     tcb->entry_func     = func;
     tcb->entry_arg      = arg;
     tcb->restartable    = 0;
@@ -164,8 +168,7 @@ void os_task_delete(uint8_t task_id) {
         irq_restore(key);
         return;
     }
-    if (tcb->state == TASK_READY)
-        os_ready_queue_remove(tcb);
+    os_task_detach(tcb);         /* also frees any mutexes it still holds */
     tcb->state = TASK_TERMINATED;
     os_task_count_dec();
     ktrace_log(EVT_TASK_DELETE, task_id, 0);

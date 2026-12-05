@@ -21,6 +21,8 @@
 static mutex_t     print_mutex;
 static msgqueue_t  demo_mq;
 static uint8_t     mq_buf[MQ_MAX_MSGS * MQ_MSG_SIZE];
+mutex_t            demo_lock;          /* used by the shell's `ipc` test */
+volatile uint8_t   stress_peak_prio;
 
 /* ---- Demo tasks ---------------------------------------------------- */
 
@@ -125,6 +127,23 @@ static void stress_task(void *arg) {
             (void)r;
             break;
         }
+        case CRASH_LOCK:
+            /* Die while holding the lock every printing task needs.  The
+             * fault manager must free it, or the system deadlocks. */
+            mutex_lock(&print_mutex);
+            __asm volatile ("udf #0");
+            break;
+        case STRESS_HOLD:
+            /* Hold demo_lock for 300 ms and record the highest priority
+             * we get boosted to while the shell waits for it. */
+            mutex_lock(&demo_lock);
+            for (int i = 0; i < 30; i++) {
+                if (self->priority > stress_peak_prio)
+                    stress_peak_prio = self->priority;
+                os_task_delay(10);
+            }
+            mutex_unlock(&demo_lock);
+            break;
         default:
             break;
         }
@@ -150,6 +169,7 @@ int main(void) {
     os_init();
 
     mutex_init(&print_mutex);
+    mutex_init(&demo_lock);
     mq_init(&demo_mq, mq_buf, MQ_MSG_SIZE, MQ_MAX_MSGS);
 
     os_task_create(heartbeat_task, NULL, 2, "heartbeat");

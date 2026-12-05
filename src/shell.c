@@ -14,6 +14,8 @@
 #include "fault.h"
 #include "mpu.h"
 #include "cortex_m3.h"
+#include "semaphore.h"
+#include "msgqueue.h"
 #include <stddef.h>
 
 static volatile uint8_t crash_trigger;
@@ -100,9 +102,90 @@ static void cmd_crash(const char *arg) {
     } else if (str_eq(arg, "div0")) {
         uart_puts("Triggering divide-by-zero on 'stress'...\r\n");
         crash_trigger = CRASH_DIV0;
+    } else if (str_eq(arg, "lock")) {
+        uart_puts("Crashing 'stress' while it holds the print mutex...\r\n");
+        crash_trigger = CRASH_LOCK;
     } else {
-        uart_puts("usage: crash [stack|udf|div0]\r\n");
+        uart_puts("usage: crash [stack|udf|div0|lock]\r\n");
     }
+}
+
+/* ---- ipc: live self-test of the timed blocking calls --------------- */
+
+static const char *result_name(int r) {
+    if (r == OS_OK)          return "OK";
+    if (r == OS_ERR_TIMEOUT) return "TIMEOUT";
+    return "ERROR";
+}
+
+static tcb_t *find_task(const char *name) {
+    for (uint8_t i = 0; i < MAX_TASKS; i++) {
+        tcb_t *t = os_task_get(i);
+        if (t->state != TASK_TERMINATED && str_eq(t->name, name))
+            return t;
+    }
+    return NULL;
+}
+
+static void cmd_ipc(void) {
+    static semaphore_t sem;
+    static msgqueue_t  q;
+    static uint32_t    qbuf[2];
+    uint32_t t0, v = 42, out = 0;
+    int r;
+
+    sem_init(&sem, 0);
+    t0 = os_get_ticks();
+    r  = sem_wait_timeout(&sem, 50);
+    uart_printf("sem   wait  empty,  50 ms : %-7s after %u ms\r\n",
+                result_name(r), os_get_ticks() - t0);
+    sem_post(&sem);
+    r = sem_wait_timeout(&sem, 50);
+    uart_printf("sem   wait  posted        : %s\r\n", result_name(r));
+
+    mq_init(&q, qbuf, sizeof(uint32_t), 2);
+    t0 = os_get_ticks();
+    r  = mq_recv_timeout(&q, &out, 20);
+    uart_printf("mq    recv  empty,  20 ms : %-7s after %u ms\r\n",
+                result_name(r), os_get_ticks() - t0);
+    (void)mq_send_timeout(&q, &v, OS_NO_WAIT);
+    (void)mq_send_timeout(&q, &v, OS_NO_WAIT);
+    t0 = os_get_ticks();
+    r  = mq_send_timeout(&q, &v, 20);
+    uart_printf("mq    send  full,   20 ms : %-7s after %u ms\r\n",
+                result_name(r), os_get_ticks() - t0);
+    r = mq_recv_timeout(&q, &out, OS_NO_WAIT);
+    uart_printf("mq    recv  full          : %s (value %u)\r\n",
+                result_name(r), out);
+
+    /* Mutex: let the low-priority 'stress' task take demo_lock, then try
+     * to get it from here (prio 4) with a timeout. */
+    tcb_t *st = find_task("stress");
+    if (st == NULL) {
+        uart_puts("mutex test skipped: 'stress' is not running\r\n");
+        return;
+    }
+    stress_peak_prio = 0;
+    crash_trigger = STRESS_HOLD;
+    for (int i = 0; i < 50 && demo_lock.owner != st; i++)
+        os_task_delay(10);
+    if (demo_lock.owner != st) {
+        uart_puts("mutex test skipped: 'stress' did not take the lock\r\n");
+        return;
+    }
+    t0 = os_get_ticks();
+    r  = mutex_lock_timeout(&demo_lock, 50);
+    uart_printf("mutex lock  held,   50 ms : %-7s after %u ms\r\n",
+                result_name(r), os_get_ticks() - t0);
+    uart_printf("  priority inheritance    : 'stress' %u -> %u while we "
+                "waited, back to %u after timeout\r\n",
+                st->base_priority, stress_peak_prio, st->priority);
+    t0 = os_get_ticks();
+    r  = mutex_lock_timeout(&demo_lock, 1000);
+    uart_printf("mutex lock  held, 1000 ms : %-7s after %u ms (handed over)\r\n",
+                result_name(r), os_get_ticks() - t0);
+    if (r == OS_OK)
+        (void)mutex_unlock(&demo_lock);
 }
 
 static void cmd_help(void) {
@@ -113,7 +196,8 @@ static void cmd_help(void) {
     uart_puts("  uptime              - system uptime\r\n");
     uart_puts("  trace [N|faults|clear] - kernel event trace (last N, default 24)\r\n");
     uart_puts("  fault               - fault history log\r\n");
-    uart_puts("  crash [stack|udf|div0] - inject a fault into 'stress'\r\n");
+    uart_puts("  crash [stack|udf|div0|lock] - inject a fault into 'stress'\r\n");
+    uart_puts("  ipc                 - self-test timed sem/queue/mutex waits\r\n");
     uart_puts("  mpu                 - MPU stack-guard layout\r\n");
     uart_puts("  version             - kernel version\r\n");
     uart_puts("  reboot              - system reset\r\n");
@@ -158,6 +242,7 @@ static void shell_exec(char *line) {
     }
     else if (str_eq(line, "fault"))   fault_dump();
     else if (str_eq(line, "crash"))   cmd_crash(arg);
+    else if (str_eq(line, "ipc"))     cmd_ipc();
     else if (str_eq(line, "mpu"))     mpu_dump();
     else if (str_eq(line, "version")) cmd_version();
     else if (str_eq(line, "reboot")) {

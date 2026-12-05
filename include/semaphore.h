@@ -16,6 +16,8 @@ typedef struct {
 
 void sem_init(semaphore_t *s, int32_t initial_count);
 void sem_wait(semaphore_t *s);
+/* OS_OK, or OS_ERR_TIMEOUT if no unit arrived within `timeout` ticks. */
+int  sem_wait_timeout(semaphore_t *s, uint32_t timeout);
 void sem_post(semaphore_t *s);
 
 #endif

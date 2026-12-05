@@ -22,6 +22,8 @@ typedef enum {
     EVT_STACK_OVF    = 9,
     EVT_TASK_RESTART = 10,
     EVT_MPU_FAULT    = 11,
+    EVT_TIMEOUT      = 12,
+    EVT_MUTEX_RELEASE = 13,   /* held mutex freed by fault/delete */
 } trace_evt_t;
 
 typedef struct {
@@ -36,7 +38,7 @@ void ktrace_log(uint8_t type, uint8_t task_id, uint16_t extra);
 #define TRACE_ALL     0xFFFFFFFFu
 #define TRACE_FAULTS  ((1u << EVT_FAULT) | (1u << EVT_STACK_OVF) | \
                        (1u << EVT_TASK_RESTART) | (1u << EVT_MPU_FAULT) | \
-                       (1u << EVT_TASK_DELETE))
+                       (1u << EVT_TASK_DELETE) | (1u << EVT_MUTEX_RELEASE))
 
 void ktrace_dump(uint32_t max_events, uint32_t type_mask);
 void ktrace_clear(void);

@@ -58,8 +58,12 @@ void SysTick_Handler(void) {
     for (int i = 0; i < MAX_TASKS; i++) {
         tcb_t *t = &task_pool[i];
         if (t->state == TASK_BLOCKED && t->delay_ticks > 0) {
-            if (--t->delay_ticks == 0)
-                os_wake(t);
+            if (--t->delay_ticks == 0) {
+                if (t->wait_q)          /* timed wait on a kernel object */
+                    os_wait_expired(t);
+                else                    /* plain os_task_delay()          */
+                    os_wake(t);
+            }
         }
     }
 

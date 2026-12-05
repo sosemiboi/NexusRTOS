@@ -19,6 +19,17 @@ typedef enum {
 
 typedef void (*task_func_t)(void *arg);
 
+/* Timeouts for the blocking calls are in ticks (1 tick = 1 ms). */
+#define OS_WAIT_FOREVER   0xFFFFFFFFu
+#define OS_NO_WAIT        0u
+
+/* Return codes of the blocking calls */
+#define OS_OK              0
+#define OS_ERR_NOT_OWNER  (-1)   /* mutex_unlock by a non-owner           */
+#define OS_ERR_TIMEOUT    (-2)   /* timeout expired before the event      */
+
+struct mutex;
+
 /*
  * The first three fields are read by context_switch.s at fixed offsets
  * (checked with _Static_assert in task.c).  Do not reorder them.
@@ -33,8 +44,12 @@ typedef struct tcb {
     task_state_t state;
     uint32_t    *stack_base;      /* STACK_SIZE words, 2 KB aligned         */
     char         name[16];
-    uint32_t     delay_ticks;
+    uint32_t     delay_ticks;     /* sleep / wait timeout countdown (0=none)*/
     struct tcb  *next;            /* ready-queue / wait-queue link          */
+    struct tcb **wait_q;          /* wait queue we are on, NULL if none     */
+    struct mutex *wait_mutex;     /* mutex we are waiting for, if any       */
+    struct mutex *owned;          /* mutexes we hold (linked via next_owned)*/
+    volatile uint8_t timed_out;   /* last wait ended by timeout             */
     task_func_t  entry_func;
     void        *entry_arg;
     uint8_t      restartable;

@@ -24,8 +24,12 @@ void    os_task_count_dec(void);
  * All of these must be called with IRQs masked. */
 void    os_waitq_insert(tcb_t **q, tcb_t *t);
 tcb_t  *os_waitq_pop(tcb_t **q);
+void    os_waitq_remove(tcb_t **q, tcb_t *t);
 void    os_block_current(tcb_t **q);
+void    os_block_current_timeout(tcb_t **q, uint32_t ticks);
 void    os_wake(tcb_t *t);
+void    os_wait_expired(tcb_t *t);       /* SysTick: wait timed out      */
+uint32_t os_task_detach(tcb_t *t);       /* drop all kernel links of t   */
 void    os_task_set_priority(tcb_t *t, uint8_t prio);
 
 #endif

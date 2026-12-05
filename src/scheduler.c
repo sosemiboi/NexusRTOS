@@ -10,6 +10,7 @@
 #include "ktrace.h"
 #include "fault.h"
 #include "mpu.h"
+#include "mutex.h"
 #include <stddef.h>
 
 /* ---- Kernel global state ------------------------------------------- */
@@ -86,21 +87,73 @@ tcb_t *os_waitq_pop(tcb_t **q) {
     tcb_t *t = *q;
     if (t) {
         *q = t->next;
-        t->next = NULL;
+        t->next   = NULL;
+        t->wait_q = NULL;
     }
     return t;
 }
 
-void os_block_current(tcb_t **q) {
+void os_waitq_remove(tcb_t **q, tcb_t *t) {
+    while (*q != NULL && *q != t)
+        q = &(*q)->next;
+    if (*q == t) {
+        *q = t->next;
+        t->next = NULL;
+    }
+    t->wait_q = NULL;
+}
+
+/* Block the running task on wait queue `q`.  With a finite `ticks` the
+ * SysTick handler takes it off the queue again when the time is up and
+ * sets `timed_out`; the caller reads that flag after it resumes. */
+void os_block_current_timeout(tcb_t **q, uint32_t ticks) {
     tcb_t *self = current_task;
-    self->state = TASK_BLOCKED;
+    self->state       = TASK_BLOCKED;
+    self->timed_out   = 0;
+    self->wait_q      = q;
+    self->delay_ticks = (ticks == OS_WAIT_FOREVER) ? 0 : ticks;
     os_waitq_insert(q, self);
 }
 
+void os_block_current(tcb_t **q) {
+    os_block_current_timeout(q, OS_WAIT_FOREVER);
+}
+
 void os_wake(tcb_t *t) {
+    t->delay_ticks = 0;          /* woken by the event: cancel the timeout */
     t->state = TASK_READY;
     os_ready_queue_add(t);
     ktrace_log(EVT_TASK_WAKE, t->id, 0);
+}
+
+/* SysTick: the wait of `t` ran out before the event arrived. */
+void os_wait_expired(tcb_t *t) {
+    if (t->wait_q)
+        os_waitq_remove(t->wait_q, t);
+    t->timed_out = 1;
+    mutex_t *m = t->wait_mutex;
+    t->wait_mutex = NULL;
+    if (m && m->owner)           /* the owner may lose inherited priority */
+        mutex_update_owner_priority(m->owner);
+    ktrace_log(EVT_TIMEOUT, t->id, 0);
+    os_wake(t);
+}
+
+/* Remove every link the kernel holds to `t` (ready queue, wait queue,
+ * timeout) and free the mutexes it owns, handing each one to its next
+ * waiter.  Used when a task is deleted or recovered after a fault, so a
+ * crash while holding a lock cannot deadlock the tasks waiting for it.
+ * Returns the number of mutexes released.  IRQs masked. */
+uint32_t os_task_detach(tcb_t *t) {
+    os_ready_queue_remove(t);
+    if (t->wait_q)
+        os_waitq_remove(t->wait_q, t);
+    mutex_t *m = t->wait_mutex;
+    t->wait_mutex  = NULL;
+    t->delay_ticks = 0;
+    if (m && m->owner)
+        mutex_update_owner_priority(m->owner);
+    return mutex_release_all(t);
 }
 
 void os_task_set_priority(tcb_t *t, uint8_t prio) {

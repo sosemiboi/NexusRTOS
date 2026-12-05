@@ -46,6 +46,8 @@ static const char *evt_name(uint8_t t) {
     case EVT_STACK_OVF:    return "STK_OVF";
     case EVT_TASK_RESTART: return "RESTART";
     case EVT_MPU_FAULT:    return "MPU_FLT";
+    case EVT_TIMEOUT:      return "TIMEOUT";
+    case EVT_MUTEX_RELEASE: return "MTX_RLS";
     }
     return "?";
 }

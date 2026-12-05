@@ -9,76 +9,141 @@
 #include "cortex_m3.h"
 #include "ktrace.h"
 #include "fault.h"
+#include "mpu.h"
+#include <stddef.h>
 
 /* ---- Kernel global state ------------------------------------------- */
 tcb_t   task_pool[MAX_TASKS];
 tcb_t  *current_task;
 
-static tcb_t *ready_queue[MAX_PRIORITY_LEVELS];
-static uint8_t task_count_val;
+/* One FIFO per priority plus a bitmap of non-empty levels, so picking the
+ * next task is O(1): a single CLZ instruction. */
+static tcb_t   *rq_head[MAX_PRIORITY_LEVELS];
+static tcb_t   *rq_tail[MAX_PRIORITY_LEVELS];
+static uint32_t rq_bitmap;
+static uint8_t  task_count_val;
 
-/* ---- Ready-queue helpers ------------------------------------------- */
+/* ---- Ready-queue helpers (call with IRQs masked) ------------------- */
 
 void os_ready_queue_add(tcb_t *task) {
     uint8_t prio = task->priority;
     task->next = NULL;
-
-    if (ready_queue[prio] == NULL) {
-        ready_queue[prio] = task;
-        return;
-    }
-
-    /* append to tail — gives FIFO / round-robin within the same prio */
-    tcb_t *tail = ready_queue[prio];
-    while (tail->next != NULL)
-        tail = tail->next;
-    tail->next = task;
+    if (rq_head[prio] == NULL)
+        rq_head[prio] = task;
+    else
+        rq_tail[prio]->next = task;
+    rq_tail[prio] = task;
+    rq_bitmap |= (1u << prio);
 }
 
 void os_ready_queue_remove(tcb_t *task) {
     uint8_t prio = task->priority;
-    tcb_t **pp = &ready_queue[prio];
+    tcb_t *prev = NULL;
+    tcb_t *cur  = rq_head[prio];
 
-    while (*pp != NULL) {
-        if (*pp == task) {
-            *pp = task->next;
-            task->next = NULL;
-            return;
-        }
-        pp = &(*pp)->next;
+    while (cur != NULL && cur != task) {
+        prev = cur;
+        cur  = cur->next;
+    }
+    if (cur == NULL)
+        return;                         /* not queued: nothing to do */
+
+    if (prev)
+        prev->next = task->next;
+    else
+        rq_head[prio] = task->next;
+    if (rq_tail[prio] == task)
+        rq_tail[prio] = prev;
+    if (rq_head[prio] == NULL)
+        rq_bitmap &= ~(1u << prio);
+    task->next = NULL;
+}
+
+static tcb_t *ready_queue_pop_highest(void) {
+    if (rq_bitmap == 0)
+        return NULL;
+    uint32_t prio = 31u - (uint32_t)__builtin_clz(rq_bitmap);
+    tcb_t *t = rq_head[prio];
+    rq_head[prio] = t->next;
+    if (rq_head[prio] == NULL) {
+        rq_tail[prio] = NULL;
+        rq_bitmap &= ~(1u << prio);
+    }
+    t->next = NULL;
+    return t;
+}
+
+/* ---- Wait queues (priority ordered, FIFO among equals) ------------- */
+
+void os_waitq_insert(tcb_t **q, tcb_t *t) {
+    while (*q != NULL && (*q)->priority >= t->priority)
+        q = &(*q)->next;
+    t->next = *q;
+    *q = t;
+}
+
+tcb_t *os_waitq_pop(tcb_t **q) {
+    tcb_t *t = *q;
+    if (t) {
+        *q = t->next;
+        t->next = NULL;
+    }
+    return t;
+}
+
+void os_block_current(tcb_t **q) {
+    tcb_t *self = current_task;
+    self->state = TASK_BLOCKED;
+    os_waitq_insert(q, self);
+}
+
+void os_wake(tcb_t *t) {
+    t->state = TASK_READY;
+    os_ready_queue_add(t);
+    ktrace_log(EVT_TASK_WAKE, t->id, 0);
+}
+
+void os_task_set_priority(tcb_t *t, uint8_t prio) {
+    if (t->priority == prio)
+        return;
+    if (t->state == TASK_READY) {
+        os_ready_queue_remove(t);
+        t->priority = prio;
+        os_ready_queue_add(t);
+    } else {
+        t->priority = prio;
     }
 }
 
-/* ---- Scheduler ----------------------------------------------------- */
+/* ---- Scheduler (runs inside PendSV, IRQs masked) ------------------- */
 
 void os_schedule(void) {
-    uint32_t now = os_get_ticks();
+    uint64_t now  = os_get_time_us();
+    tcb_t   *prev = current_task;
 
-    /* Account CPU time for the outgoing task */
-    if (current_task != NULL && current_task->state == TASK_RUNNING) {
-        current_task->run_ticks += now - current_task->last_switched_in;
-        current_task->state = TASK_READY;
-        os_ready_queue_add(current_task);
-    }
+    if (prev != NULL) {
+        prev->run_us += now - prev->last_in_us;
 
-    tcb_t *prev = current_task;
-
-    /* Pick the highest-priority ready task */
-    for (int i = MAX_PRIORITY_LEVELS - 1; i >= 0; i--) {
-        if (ready_queue[i] != NULL) {
-            current_task = ready_queue[i];
-            ready_queue[i] = current_task->next;
-            current_task->next = NULL;
-            current_task->state = TASK_RUNNING;
-            current_task->last_switched_in = now;
-            current_task->switch_count++;
-
-            if (prev != current_task)
-                ktrace_log(EVT_TASK_SWITCH, current_task->id,
-                           prev ? prev->id : 0xFF);
-            return;
+        if (prev->fault_pending) {
+            /* PendSV did not save this context: rebuild or retire it. */
+            fault_recover_task(prev);
+        } else if (prev->state == TASK_RUNNING) {
+            prev->state = TASK_READY;
+            os_ready_queue_add(prev);
         }
     }
+
+    tcb_t *next = ready_queue_pop_highest();
+    /* The idle task never blocks, so `next` is never NULL. */
+    next->state      = TASK_RUNNING;
+    next->last_in_us = now;
+    next->switch_count++;
+    current_task = next;
+
+    if (prev != next)
+        ktrace_log(EVT_TASK_SWITCH, next->id, prev ? prev->id : 0xFF);
+
+    mpu_set_stack_guard(next->stack_base);
 }
 
 /* ---- Init / Start -------------------------------------------------- */
@@ -91,7 +156,8 @@ static void idle_entry(void *arg) {
 
 void os_init(void) {
     for (int i = 0; i < MAX_PRIORITY_LEVELS; i++)
-        ready_queue[i] = NULL;
+        rq_head[i] = rq_tail[i] = NULL;
+    rq_bitmap = 0;
 
     for (int i = 0; i < MAX_TASKS; i++)
         task_pool[i].state = TASK_TERMINATED;
@@ -102,6 +168,7 @@ void os_init(void) {
     os_heap_init();
     ktrace_init();
     fault_init();
+    mpu_init();
 
     /* The idle task lives at priority 0 -- always schedulable */
     os_task_create(idle_entry, NULL, 0, "idle");
@@ -110,20 +177,21 @@ void os_init(void) {
 void os_start(void) {
     __disable_irq();
 
-    /* Set PendSV and SysTick to the lowest exception priority */
-    SCB_SHPR3 |= (0xFFU << 16);   /* PendSV  prio = 0xFF */
-    SCB_SHPR3 |= (0xFFU << 24);   /* SysTick prio = 0xFF */
+    /* PendSV and SysTick at the lowest exception priority */
+    SCB_SHPR3 |= (0xFFU << 16);   /* PendSV  */
+    SCB_SHPR3 |= (0xFFU << 24);   /* SysTick */
 
     systick_init();
 
     /* Signal "no previous task" so PendSV skips the first save */
     __set_PSP(0);
 
-    /* Kick the first context switch */
-    trigger_pendsv();
+    SCB_ICSR = SCB_ICSR_PENDSVSET;
+    __DSB();
     __enable_irq();
+    __ISB();
 
-    /* We never return — PendSV takes over */
+    /* Never reached: PendSV switches to the first task. */
     while (1)
         ;
 }

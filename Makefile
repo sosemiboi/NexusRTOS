@@ -9,14 +9,19 @@ OBJCOPY = $(PREFIX)objcopy
 SIZE    = $(PREFIX)size
 GDB     = $(PREFIX)gdb
 QEMU    = qemu-system-arm
+PYTHON ?= python3
 
 TARGET  = nexus-rtos
 
-CFLAGS  = -mcpu=cortex-m3 -mthumb -Wall -Wextra -Os -g \
-          -ffreestanding -nostdlib -Iinclude
-ASFLAGS = -mcpu=cortex-m3 -mthumb -g
-LDFLAGS = -mcpu=cortex-m3 -mthumb -nostdlib -T linker.ld \
-          -Wl,-Map=$(TARGET).map,--gc-sections
+ARCH    = -mcpu=cortex-m3 -mthumb
+CFLAGS  = $(ARCH) -std=gnu11 -Os -g \
+          -Wall -Wextra -Wshadow -Wstack-usage=256 \
+          -ffreestanding -fno-common -ffunction-sections -fdata-sections \
+          -Iinclude -MMD -MP $(CFLAGS_EXTRA)
+ASFLAGS = $(ARCH) -g
+LDFLAGS = $(ARCH) -nostdlib -T linker.ld \
+          -Wl,-Map=$(TARGET).map,--gc-sections,--print-memory-usage
+LDLIBS  = -lgcc
 
 C_SRCS  = src/startup.c   \
           src/scheduler.c  \
@@ -30,18 +35,20 @@ C_SRCS  = src/startup.c   \
           src/shell.c      \
           src/ktrace.c     \
           src/fault.c      \
+          src/mpu.c        \
           src/main.c
 
 S_SRCS  = src/context_switch.s
 
 OBJS    = $(C_SRCS:.c=.o) $(S_SRCS:.s=.o)
+DEPS    = $(C_SRCS:.c=.d)
 
-# ── Rules ──────────────────────────────────────────────────────────────
+# ---- Rules -------------------------------------------------------------
 all: $(TARGET).bin
 	$(SIZE) $(TARGET).elf
 
-$(TARGET).elf: $(OBJS)
-	$(LD) $(LDFLAGS) -o $@ $^
+$(TARGET).elf: $(OBJS) linker.ld
+	$(LD) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 
 $(TARGET).bin: $(TARGET).elf
 	$(OBJCOPY) -O binary $< $@
@@ -52,15 +59,21 @@ $(TARGET).bin: $(TARGET).elf
 %.o: %.s
 	$(AS) $(ASFLAGS) -c -o $@ $<
 
-# ── Run / Debug ────────────────────────────────────────────────────────
+-include $(DEPS)
+
+# ---- Run / Test / Debug ------------------------------------------------
 run: $(TARGET).elf
 	$(QEMU) -M lm3s6965evb -nographic -kernel $(TARGET).elf
+
+# Scripted QEMU session + assertions (used by CI)
+test: $(TARGET).elf
+	$(PYTHON) tests/qemu_run.py --check --log test-run.log
 
 debug: $(TARGET).elf
 	$(QEMU) -M lm3s6965evb -nographic -kernel $(TARGET).elf -S -gdb tcp::3333 &
 	$(GDB) $(TARGET).elf -x .gdbinit
 
 clean:
-	rm -f $(OBJS) $(TARGET).elf $(TARGET).bin $(TARGET).map
+	rm -f $(OBJS) $(DEPS) $(TARGET).elf $(TARGET).bin $(TARGET).map test-run.log
 
-.PHONY: all run debug clean
+.PHONY: all run test debug clean

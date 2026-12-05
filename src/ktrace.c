@@ -6,17 +6,21 @@
 #include "ktrace.h"
 #include "sysclock.h"
 #include "uart.h"
+#include "task.h"
+#include "cortex_m3.h"
 
 static trace_event_t trace_buf[TRACE_BUF_SIZE];
-static volatile uint32_t trace_head;
-static volatile uint32_t trace_count;
+static uint32_t trace_head;
+static uint32_t trace_count;
 
 void ktrace_init(void) {
     trace_head  = 0;
     trace_count = 0;
 }
 
+/* Callable from tasks and ISRs alike. */
 void ktrace_log(uint8_t type, uint8_t task_id, uint16_t extra) {
+    uint32_t key = irq_save();
     trace_event_t *evt = &trace_buf[trace_head];
     evt->timestamp = os_get_ticks();
     evt->type      = type;
@@ -25,59 +29,67 @@ void ktrace_log(uint8_t type, uint8_t task_id, uint16_t extra) {
     trace_head = (trace_head + 1) % TRACE_BUF_SIZE;
     if (trace_count < TRACE_BUF_SIZE)
         trace_count++;
+    irq_restore(key);
 }
 
 static const char *evt_name(uint8_t t) {
     switch (t) {
-    case EVT_TASK_SWITCH:  return "SWITCH  ";
-    case EVT_TASK_CREATE:  return "CREATE  ";
-    case EVT_TASK_DELETE:  return "DELETE  ";
-    case EVT_TASK_DELAY:   return "DELAY   ";
-    case EVT_TASK_WAKE:    return "WAKE    ";
+    case EVT_TASK_SWITCH:  return "SWITCH";
+    case EVT_TASK_CREATE:  return "CREATE";
+    case EVT_TASK_DELETE:  return "DELETE";
+    case EVT_TASK_DELAY:   return "DELAY";
+    case EVT_TASK_WAKE:    return "WAKE";
     case EVT_MUTEX_LOCK:   return "MTX_LOCK";
     case EVT_MUTEX_UNLOCK: return "MTX_UNLK";
     case EVT_MUTEX_BLOCK:  return "MTX_BLCK";
-    case EVT_FAULT:        return "FAULT   ";
-    case EVT_STACK_OVF:    return "STK_OVF ";
-    case EVT_TASK_RESTART: return "RESTART ";
+    case EVT_FAULT:        return "FAULT";
+    case EVT_STACK_OVF:    return "STK_OVF";
+    case EVT_TASK_RESTART: return "RESTART";
+    case EVT_MPU_FAULT:    return "MPU_FLT";
     }
-    return "????????";
+    return "?";
 }
 
-void ktrace_dump(void) {
-    if (trace_count == 0) {
+static const char *task_name(uint8_t id) {
+    tcb_t *t = os_task_get(id);
+    return t ? t->name : "-";
+}
+
+void ktrace_dump(uint32_t max_events, uint32_t type_mask) {
+    uint32_t key = irq_save();
+    uint32_t total = trace_count, head = trace_head;
+    irq_restore(key);
+
+    if (total == 0) {
         uart_puts("(trace buffer empty)\r\n");
         return;
     }
 
-    uart_puts("TICK       EVENT      TID  EXTRA\r\n");
-    uart_puts("---------  --------   ---  -----\r\n");
-
-    uint32_t start;
-    uint32_t n = trace_count;
-    if (n >= TRACE_BUF_SIZE)
-        start = trace_head;
-    else
-        start = (trace_head + TRACE_BUF_SIZE - n) % TRACE_BUF_SIZE;
-
-    /* Show the last 32 events to keep output manageable */
-    if (n > 32) {
-        start = (trace_head + TRACE_BUF_SIZE - 32) % TRACE_BUF_SIZE;
-        n = 32;
+    /* Walk backwards to find the oldest of the last `max_events` matches */
+    uint32_t start = head, shown = 0;
+    for (uint32_t i = 0; i < total && shown < max_events; i++) {
+        start = (start + TRACE_BUF_SIZE - 1) % TRACE_BUF_SIZE;
+        if (type_mask & (1u << trace_buf[start].type))
+            shown++;
     }
 
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t idx = (start + i) % TRACE_BUF_SIZE;
-        trace_event_t *e = &trace_buf[idx];
-        uart_printf("%-9u  %s   %u    %u\r\n",
-                    e->timestamp, evt_name(e->type),
-                    e->task_id, e->extra);
+    uart_puts("TICK      EVENT     TASK            EXTRA\r\n");
+    uart_puts("--------  --------  --------------  -----\r\n");
+    for (uint32_t i = start, n = 0; n < shown;
+         i = (i + 1) % TRACE_BUF_SIZE) {
+        trace_event_t e = trace_buf[i];
+        if (!(type_mask & (1u << e.type)))
+            continue;
+        uart_printf("%-8u  %-8s  %-14s  %u\r\n", e.timestamp,
+                    evt_name(e.type), task_name(e.task_id), e.extra);
+        n++;
     }
-    uart_printf("(%u events total, showing last %u)\r\n", trace_count, n);
+    uart_printf("(%u events buffered, showing %u)\r\n", total, shown);
 }
 
 void ktrace_clear(void) {
+    uint32_t key = irq_save();
     trace_head  = 0;
     trace_count = 0;
-    uart_puts("Trace buffer cleared.\r\n");
+    irq_restore(key);
 }

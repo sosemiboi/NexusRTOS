@@ -1,6 +1,19 @@
 /*
  * NexusRTOS - Real-Time Operating System for ARM Cortex-M
  * Copyright (c) 2026 - MIT License (see LICENSE)
+ *
+ * Fault manager.
+ *
+ * Every task fault takes the same path, whatever detected it:
+ *
+ *   detector                         -> mark t->fault_pending, pend PendSV
+ *   PendSV sees fault_pending        -> skips saving the dead context
+ *   os_schedule -> fault_recover_task -> rebuild stack + READY, or TERMINATED
+ *
+ * Detectors: the MPU stack guard (MemManage), Bus/Usage/Hard faults, the
+ * PendSV stack-limit check, and the SysTick canary sweep.  Because the
+ * dead context is never saved, the freshly built restart frame can no
+ * longer be overwritten (the bug in the old recovery-stub design).
  */
 
 #include "fault.h"
@@ -10,22 +23,53 @@
 #include "uart.h"
 #include "cortex_m3.h"
 #include "os_config.h"
+#include <stddef.h>
 
 static fault_record_t fault_log[FAULT_LOG_SIZE];
 static uint32_t fault_head;
 static uint32_t fault_count;
 
+/* Tiny stack the faulting task "returns" onto, so the exception return
+ * never touches the broken PSP.  Only used for an instant: PendSV runs
+ * next and never saves this context. */
+static uint32_t fault_tramp_stack[16] __attribute__((aligned(8)));
+
+/* Thread-mode parking loop for a dead context (runs on the trampoline
+ * stack until PendSV, already pending, switches away for good). */
+static void fault_park(void) {
+    while (1)
+        trigger_pendsv();
+}
+
 void fault_init(void) {
     fault_head  = 0;
     fault_count = 0;
+
+    /* Give MemManage / BusFault / UsageFault their own handlers instead of
+     * escalating everything to HardFault, and trap integer divide-by-0. */
+    SCB_SHCSR |= SCB_SHCSR_MEMFAULTENA | SCB_SHCSR_BUSFAULTENA |
+                 SCB_SHCSR_USGFAULTENA;
+    SCB_CCR   |= SCB_CCR_DIV_0_TRP;
+}
+
+const char *fault_type_name(uint8_t type) {
+    switch (type) {
+    case FAULT_STKOVF: return "STK_OVF";
+    case FAULT_MPU:    return "MPU";
+    case FAULT_BUS:    return "BUS";
+    case FAULT_USAGE:  return "USAGE";
+    case FAULT_HARD:   return "HARD";
+    }
+    return "?";
 }
 
 static void record_fault(uint8_t task_id, uint8_t type, uint32_t pc,
-                          uint32_t lr) {
+                         uint32_t addr, uint32_t cfsr) {
     fault_record_t *r = &fault_log[fault_head];
     r->tick    = os_get_ticks();
     r->pc      = pc;
-    r->lr      = lr;
+    r->addr    = addr;
+    r->cfsr    = cfsr;
     r->task_id = task_id;
     r->type    = type;
     fault_head = (fault_head + 1) % FAULT_LOG_SIZE;
@@ -33,112 +77,165 @@ static void record_fault(uint8_t task_id, uint8_t type, uint32_t pc,
         fault_count++;
 }
 
-int fault_restart_task(tcb_t *task) {
-    if (task->entry_func == 0)
-        return -1;
+/* Called with IRQs masked, for a task that is NOT executing right now. */
+void fault_recover_task(tcb_t *t) {
+    t->fault_pending = FAULT_NONE;
+    os_ready_queue_remove(t);
 
-    ktrace_log(EVT_TASK_RESTART, task->id, task->fault_count);
-
-    task->state       = TASK_READY;
-    task->delay_ticks = 0;
-    task->next        = NULL;
-    task->priority    = task->base_priority;
-    task->fault_count++;
-
-    /* Re-paint stack canaries */
-    for (int i = 0; i < STACK_CANARY_WORDS; i++)
-        task->stack[i] = STACK_CANARY;
-
-    /* Re-initialize the stack frame pointing to the original entry */
-    uint32_t *sp = &task->stack[STACK_SIZE];
-    *(--sp) = 0x01000000u;
-    *(--sp) = (uint32_t)task->entry_func;
-    *(--sp) = 0;
-    *(--sp) = 0;
-    *(--sp) = 0;
-    *(--sp) = 0;
-    *(--sp) = 0;
-    *(--sp) = (uint32_t)task->entry_arg;
-    *(--sp) = 0; *(--sp) = 0; *(--sp) = 0; *(--sp) = 0;
-    *(--sp) = 0; *(--sp) = 0; *(--sp) = 0; *(--sp) = 0;
-    task->stack_ptr = sp;
-
-    os_ready_queue_add(task);
-    return 0;
+    if (t->restartable && t->entry_func != NULL) {
+        t->fault_count++;
+        t->priority    = t->base_priority;
+        t->delay_ticks = 0;
+        os_task_reset_stack(t);
+        t->state = TASK_READY;
+        os_ready_queue_add(t);
+        ktrace_log(EVT_TASK_RESTART, t->id, (uint16_t)t->fault_count);
+        uart_printf("[FAULT] task '%s' auto-restarted (crash #%u)\r\n",
+                    t->name, t->fault_count);
+    } else {
+        t->state = TASK_TERMINATED;
+        os_task_count_dec();
+        ktrace_log(EVT_TASK_DELETE, t->id, 0);
+        uart_printf("[FAULT] task '%s' terminated\r\n", t->name);
+    }
 }
+
+/* ---- Canary sweep (from SysTick, one task per tick) ---------------- */
 
 void fault_check_canary(uint8_t task_idx) {
     tcb_t *t = &task_pool[task_idx];
-    if (t->state == TASK_TERMINATED)
+    if (t->state == TASK_TERMINATED || t->fault_pending)
         return;
 
-    for (int i = 0; i < STACK_CANARY_WORDS; i++) {
-        if (t->stack[i] != STACK_CANARY) {
+    for (int i = STACK_GUARD_WORDS;
+         i < STACK_GUARD_WORDS + STACK_CANARY_WORDS; i++) {
+        if (t->stack_base[i] != STACK_CANARY) {
             ktrace_log(EVT_STACK_OVF, t->id, 0);
-            record_fault(t->id, 0, 0, 0);
+            record_fault(t->id, FAULT_STKOVF, 0,
+                         (uint32_t)&t->stack_base[i], 0);
+            uart_printf("\r\n[FAULT] stack canary smashed: task '%s' "
+                        "(id=%u)\r\n", t->name, t->id);
 
-            uart_printf("\r\n[FAULT] Stack overflow: task '%s' (id=%u)\r\n",
-                        t->name, t->id);
-
-            t->state = TASK_TERMINATED;
-            os_ready_queue_remove(t);
-
-            if (t->restartable && fault_restart_task(t) == 0) {
-                uart_printf("[FAULT] Task '%s' auto-restarted "
-                            "(crash #%u)\r\n", t->name, t->fault_count);
-            } else {
-                uart_printf("[FAULT] Task '%s' terminated.\r\n", t->name);
-                extern void os_task_count_dec(void);
-                os_task_count_dec();
-            }
-
-            if (t == current_task)
+            if (t == current_task) {
+                t->fault_pending = FAULT_STKOVF;   /* recover in PendSV */
                 trigger_pendsv();
-
+            } else {
+                fault_recover_task(t);
+            }
             return;
         }
     }
 }
 
-void HardFault_Handler_C(uint32_t *frame, uint32_t exc_lr) {
-    (void)exc_lr;
-    uint32_t stacked_pc = frame[6];
-    uint32_t stacked_lr = frame[5];
+/* ---- Hardware fault entry (HardFault/MemManage/BusFault/UsageFault) */
 
-    uint8_t tid = current_task ? current_task->id : 0xFF;
+static const char *cfsr_reason(uint32_t cfsr) {
+    if (cfsr & CFSR_MSTKERR)     return "stacking hit MPU region";
+    if (cfsr & CFSR_MUNSTKERR)   return "unstacking hit MPU region";
+    if (cfsr & CFSR_DACCVIOL)    return "data access violation";
+    if (cfsr & CFSR_IACCVIOL)    return "instruction fetch violation";
+    if (cfsr & CFSR_STKERR)      return "bus error on stacking";
+    if (cfsr & CFSR_UNSTKERR)    return "bus error on unstacking";
+    if (cfsr & CFSR_PRECISERR)   return "precise bus error";
+    if (cfsr & CFSR_IMPRECISERR) return "imprecise bus error";
+    if (cfsr & CFSR_IBUSERR)     return "instruction bus error";
+    if (cfsr & CFSR_UNDEFINSTR)  return "undefined instruction";
+    if (cfsr & CFSR_INVSTATE)    return "invalid EPSR state";
+    if (cfsr & CFSR_INVPC)       return "invalid EXC_RETURN";
+    if (cfsr & CFSR_NOCP)        return "no coprocessor";
+    if (cfsr & CFSR_UNALIGNED)   return "unaligned access";
+    if (cfsr & CFSR_DIVBYZERO)   return "divide by zero";
+    return "escalated hard fault";
+}
 
-    ktrace_log(EVT_FAULT, tid, (uint16_t)(stacked_pc & 0xFFFF));
-    record_fault(tid, 1, stacked_pc, stacked_lr);
+static void kernel_panic(uint32_t pc, uint32_t cfsr, uint32_t hfsr,
+                         uint32_t ipsr) {
+    uart_printf("\r\n[PANIC] fault in kernel/handler context "
+                "(exc=%u) PC=0x%08x CFSR=0x%08x HFSR=0x%08x\r\n",
+                ipsr, pc, cfsr, hfsr);
+    uart_printf("[PANIC] reason: %s -- system halted\r\n", cfsr_reason(cfsr));
+    __disable_irq();
+    while (1)
+        ;
+}
 
-    uart_printf("\r\n[HARDFAULT] task='%s' id=%u PC=0x%x LR=0x%x\r\n",
-                current_task ? current_task->name : "??",
-                tid, stacked_pc, stacked_lr);
+void fault_handler_c(uint32_t *frame, uint32_t exc_return) {
+    uint32_t ipsr  = __get_IPSR() & 0x1FF;
+    uint32_t cfsr  = SCB_CFSR;
+    uint32_t hfsr  = SCB_HFSR;
+    uint32_t mmfar = SCB_MMFAR;
+    uint32_t bfar  = SCB_BFAR;
+    SCB_CFSR = cfsr;                 /* write-1-to-clear the sticky bits */
+    SCB_HFSR = hfsr;
 
-    if (current_task) {
-        current_task->state = TASK_TERMINATED;
+    tcb_t *t = current_task;
+    int from_task = (exc_return & 0xC) == 0xC && t != NULL; /* thread+PSP */
 
-        if (current_task->restartable &&
-            fault_restart_task(current_task) == 0) {
-            uart_printf("[HARDFAULT] Task auto-restarted.\r\n");
-        } else {
-            uart_printf("[HARDFAULT] Task terminated.\r\n");
-            extern void os_task_count_dec(void);
-            os_task_count_dec();
-        }
-
-        /* Redirect return: set stacked PC to a recovery stub */
-        frame[6] = (uint32_t)fault_recovery_stub;
+    /* Only trust the stacked frame if stacking succeeded and it lies in
+     * the task's usable stack (reading the guard would fault again). */
+    int frame_ok = !(cfsr & (CFSR_MSTKERR | CFSR_MUNSTKERR |
+                             CFSR_STKERR | CFSR_UNSTKERR));
+    if (from_task) {
+        uint32_t f  = (uint32_t)frame;
+        uint32_t lo = (uint32_t)t->stack_limit;
+        uint32_t hi = (uint32_t)&t->stack_base[STACK_SIZE];
+        if (f < lo || f + 32 > hi)
+            frame_ok = 0;
     }
+    uint32_t pc = frame_ok ? frame[6] : 0;
+    uint32_t lr = frame_ok ? frame[5] : 0;
+
+    if (!from_task)
+        kernel_panic(pc, cfsr, hfsr, ipsr);
+
+    uint8_t type;
+    if (cfsr & 0xFFu)            type = FAULT_MPU;
+    else if (cfsr & 0xFF00u)     type = FAULT_BUS;
+    else if (cfsr & 0xFFFF0000u) type = FAULT_USAGE;
+    else                         type = FAULT_HARD;
+
+    uint32_t addr = lr;
+    if (type == FAULT_MPU && (cfsr & CFSR_MMARVALID)) addr = mmfar;
+    if (type == FAULT_BUS && (cfsr & CFSR_BFARVALID)) addr = bfar;
+
+    /* A MemManage inside the guard (or while stacking) is a stack overflow
+     * caught by the MPU on the very first offending store. */
+    uint32_t g_lo = (uint32_t)t->stack_base;
+    uint32_t g_hi = (uint32_t)t->stack_limit;
+    int guard_hit = type == FAULT_MPU &&
+        ((cfsr & CFSR_MSTKERR) ||
+         ((cfsr & CFSR_MMARVALID) && mmfar >= g_lo && mmfar < g_hi));
+
+    ktrace_log(type == FAULT_MPU ? EVT_MPU_FAULT : EVT_FAULT, t->id,
+               (uint16_t)(addr & 0xFFFF));
+    record_fault(t->id, type, pc, addr, cfsr);
+
+    uart_printf("\r\n[FAULT] %s fault in task '%s' (id=%u): %s\r\n",
+                fault_type_name(type), t->name, t->id, cfsr_reason(cfsr));
+    if (guard_hit)
+        uart_printf("[FAULT] MPU stack guard hit at 0x%08x "
+                    "(guard 0x%08x-0x%08x)\r\n",
+                    mmfar, g_lo, g_hi - 1);
+    else
+        uart_printf("[FAULT] PC=0x%08x addr=0x%08x CFSR=0x%08x\r\n",
+                    pc, addr, cfsr);
+
+    /* Divert the exception return onto the trampoline stack: its frame
+     * resumes at a stub that just waits for PendSV.  PendSV sees
+     * fault_pending, skips the save, and os_schedule recovers the task. */
+    t->fault_pending = type;
+
+    uint32_t *f = &fault_tramp_stack[16 - 8];
+    for (int i = 0; i < 6; i++)
+        f[i] = 0;                                   /* R0-R3, R12, LR */
+    f[6] = (uint32_t)fault_park & ~1u;              /* PC             */
+    f[7] = 0x01000000u;                             /* xPSR (Thumb)   */
+    __set_PSP((uint32_t)f);
+
+    trigger_pendsv();
 }
 
-/* Runs in thread mode after HardFault return */
-void __attribute__((naked)) fault_recovery_stub(void) {
-    __asm volatile(
-        "CPSIE I          \n"
-        "BL trigger_pendsv\n"
-        "1: B 1b          \n"
-    );
-}
+/* ---- Shell support ------------------------------------------------- */
 
 void fault_dump(void) {
     if (fault_count == 0) {
@@ -146,25 +243,17 @@ void fault_dump(void) {
         return;
     }
 
-    uart_puts("TICK       TYPE       TID  PC          LR\r\n");
-    uart_puts("---------  ---------  ---  ----------  ----------\r\n");
+    uart_puts("TICK      TYPE     TID  PC          ADDR        CFSR\r\n");
+    uart_puts("--------  -------  ---  ----------  ----------  ----------\r\n");
 
-    uint32_t start;
-    uint32_t n = fault_count;
-    if (n >= FAULT_LOG_SIZE)
-        start = fault_head;
-    else
-        start = 0;
-
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t idx = (start + i) % FAULT_LOG_SIZE;
-        fault_record_t *r = &fault_log[idx];
-        uart_printf("%-9u  %-9s  %u    0x%x  0x%x\r\n",
-                    r->tick,
-                    r->type == 0 ? "STK_OVF" : "HARDFLT",
-                    r->task_id, r->pc, r->lr);
+    uint32_t start = (fault_count >= FAULT_LOG_SIZE) ? fault_head : 0;
+    for (uint32_t i = 0; i < fault_count; i++) {
+        const fault_record_t *r = &fault_log[(start + i) % FAULT_LOG_SIZE];
+        uart_printf("%-8u  %-7s  %3u  0x%08x  0x%08x  0x%08x\r\n",
+                    r->tick, fault_type_name(r->type), r->task_id,
+                    r->pc, r->addr, r->cfsr);
     }
-    uart_printf("(%u faults total)\r\n", fault_count);
+    uart_printf("(%u faults recorded)\r\n", fault_count);
 }
 
 uint32_t fault_total(void) {

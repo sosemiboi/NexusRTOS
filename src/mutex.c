@@ -11,68 +11,71 @@
 
 void mutex_init(mutex_t *m) {
     m->owner      = NULL;
-    m->lock       = 0;
+    m->count      = 0;
     m->wait_queue = NULL;
 }
 
 void mutex_lock(mutex_t *m) {
-    __disable_irq();
+    uint32_t key = irq_save();
+    tcb_t *self = os_get_current_task();
 
-    if (m->lock == 0) {
-        m->lock  = 1;
-        m->owner = os_get_current_task();
-        ktrace_log(EVT_MUTEX_LOCK, m->owner->id, 0);
-        __enable_irq();
+    if (m->owner == NULL) {
+        m->owner = self;
+        m->count = 1;
+        ktrace_log(EVT_MUTEX_LOCK, self->id, 0);
+        irq_restore(key);
         return;
     }
 
-    /* Already locked — priority inheritance */
-    tcb_t *self = os_get_current_task();
-
-    if (m->owner->priority < self->priority) {
-        /* Boost owner to our priority so it runs sooner */
-        os_ready_queue_remove(m->owner);
-        m->owner->priority = self->priority;
-        if (m->owner->state == TASK_READY)
-            os_ready_queue_add(m->owner);
+    if (m->owner == self) {          /* recursive lock: no self-deadlock */
+        m->count++;
+        irq_restore(key);
+        return;
     }
 
-    self->state = TASK_BLOCKED;
-    self->next  = m->wait_queue;
-    m->wait_queue = self;
-    ktrace_log(EVT_MUTEX_BLOCK, self->id, m->owner->id);
+    /* Priority inheritance: boost the owner so it can finish and release */
+    if (m->owner->priority < self->priority)
+        os_task_set_priority(m->owner, self->priority);
 
-    __enable_irq();
+    ktrace_log(EVT_MUTEX_BLOCK, self->id, m->owner->id);
+    os_block_current(&m->wait_queue);
+    irq_restore(key);
     trigger_pendsv();
+    /* Resumed: mutex_unlock() handed ownership directly to us. */
 }
 
-void mutex_unlock(mutex_t *m) {
-    __disable_irq();
-
+int mutex_unlock(mutex_t *m) {
+    uint32_t key = irq_save();
     tcb_t *self = os_get_current_task();
-    ktrace_log(EVT_MUTEX_UNLOCK, self->id, 0);
 
-    /* Restore original priority after inheritance */
-    if (self->priority != self->base_priority) {
-        os_ready_queue_remove(self);
-        self->priority = self->base_priority;
-        if (self->state == TASK_READY)
-            os_ready_queue_add(self);
+    if (m->owner != self) {
+        irq_restore(key);
+        return -1;
+    }
+    if (--m->count > 0) {
+        irq_restore(key);
+        return 0;
     }
 
-    if (m->wait_queue != NULL) {
-        /* Transfer ownership to the first waiter */
-        tcb_t *waiter  = m->wait_queue;
-        m->wait_queue  = waiter->next;
-        waiter->next   = NULL;
-        waiter->state  = TASK_READY;
-        m->owner       = waiter;
-        os_ready_queue_add(waiter);
+    ktrace_log(EVT_MUTEX_UNLOCK, self->id, 0);
+
+    /* Drop any inherited priority */
+    os_task_set_priority(self, self->base_priority);
+
+    tcb_t *waiter = os_waitq_pop(&m->wait_queue);
+    if (waiter != NULL) {
+        m->owner = waiter;
+        m->count = 1;
+        /* New owner inherits from the highest remaining waiter */
+        if (m->wait_queue && m->wait_queue->priority > waiter->priority)
+            waiter->priority = m->wait_queue->priority;
+        os_wake(waiter);
+        ktrace_log(EVT_MUTEX_LOCK, waiter->id, 0);
     } else {
-        m->lock  = 0;
         m->owner = NULL;
     }
 
-    __enable_irq();
+    irq_restore(key);
     trigger_pendsv();
+    return 0;
 }

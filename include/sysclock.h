@@ -10,5 +10,6 @@
 
 void     systick_init(void);
 uint32_t os_get_ticks(void);
+uint64_t os_get_time_us(void);   /* microseconds since start (sub-tick) */
 
 #endif

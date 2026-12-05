@@ -28,70 +28,48 @@ void mq_init(msgqueue_t *mq, void *buffer, uint32_t msg_size,
 }
 
 int mq_send(msgqueue_t *mq, const void *msg) {
-    __disable_irq();
+    uint32_t key = irq_save();
 
-    if (mq->count >= mq->capacity) {
-        /* Queue full — block sender */
-        tcb_t *self   = os_get_current_task();
-        self->state   = TASK_BLOCKED;
-        self->next    = mq->send_wait;
-        mq->send_wait = self;
-        __enable_irq();
+    /* `while`, not `if`: another sender may refill the slot before we run */
+    while (mq->count >= mq->capacity) {
+        os_block_current(&mq->send_wait);
+        irq_restore(key);
         trigger_pendsv();
-
-        /* We resume here after being unblocked — retry */
-        __disable_irq();
+        key = irq_save();
     }
 
-    /* Copy message into the ring buffer */
     mem_copy(mq->buffer + mq->tail * mq->msg_size, msg, mq->msg_size);
     mq->tail = (mq->tail + 1) % mq->capacity;
     mq->count++;
 
-    /* Wake a blocked receiver if any */
-    if (mq->recv_wait != NULL) {
-        tcb_t *waiter  = mq->recv_wait;
-        mq->recv_wait  = waiter->next;
-        waiter->next   = NULL;
-        waiter->state  = TASK_READY;
-        os_ready_queue_add(waiter);
-    }
+    tcb_t *waiter = os_waitq_pop(&mq->recv_wait);
+    if (waiter)
+        os_wake(waiter);
 
-    __enable_irq();
+    irq_restore(key);
     trigger_pendsv();
     return 0;
 }
 
 int mq_recv(msgqueue_t *mq, void *msg) {
-    __disable_irq();
+    uint32_t key = irq_save();
 
-    if (mq->count == 0) {
-        /* Queue empty — block receiver */
-        tcb_t *self   = os_get_current_task();
-        self->state   = TASK_BLOCKED;
-        self->next    = mq->recv_wait;
-        mq->recv_wait = self;
-        __enable_irq();
+    while (mq->count == 0) {
+        os_block_current(&mq->recv_wait);
+        irq_restore(key);
         trigger_pendsv();
-
-        __disable_irq();
+        key = irq_save();
     }
 
-    /* Copy message out of the ring buffer */
     mem_copy(msg, mq->buffer + mq->head * mq->msg_size, mq->msg_size);
     mq->head = (mq->head + 1) % mq->capacity;
     mq->count--;
 
-    /* Wake a blocked sender if any */
-    if (mq->send_wait != NULL) {
-        tcb_t *waiter  = mq->send_wait;
-        mq->send_wait  = waiter->next;
-        waiter->next   = NULL;
-        waiter->state  = TASK_READY;
-        os_ready_queue_add(waiter);
-    }
+    tcb_t *waiter = os_waitq_pop(&mq->send_wait);
+    if (waiter)
+        os_wake(waiter);
 
-    __enable_irq();
+    irq_restore(key);
     trigger_pendsv();
     return 0;
 }

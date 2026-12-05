@@ -19,21 +19,27 @@ typedef enum {
 
 typedef void (*task_func_t)(void *arg);
 
+/*
+ * The first three fields are read by context_switch.s at fixed offsets
+ * (checked with _Static_assert in task.c).  Do not reorder them.
+ */
 typedef struct tcb {
-    uint32_t    *stack_ptr;       /* MUST be first -- used by context_switch.s */
-    uint32_t     stack[STACK_SIZE];
-    char         name[16];
-    uint8_t      priority;
+    uint32_t    *stack_ptr;       /* +0  saved PSP                          */
+    uint32_t    *stack_limit;     /* +4  lowest legal SP (top of MPU guard) */
+    volatile uint8_t fault_pending; /* +8  non-zero: recover at next switch */
+    uint8_t      id;
+    uint8_t      priority;        /* effective (may be boosted by PI)       */
     uint8_t      base_priority;
     task_state_t state;
+    uint32_t    *stack_base;      /* STACK_SIZE words, 2 KB aligned         */
+    char         name[16];
     uint32_t     delay_ticks;
-    uint8_t      id;
-    struct tcb  *next;            /* linked-list pointer for ready / wait queues */
+    struct tcb  *next;            /* ready-queue / wait-queue link          */
     task_func_t  entry_func;
     void        *entry_arg;
     uint8_t      restartable;
-    uint32_t     run_ticks;
-    uint32_t     last_switched_in;
+    uint64_t     run_us;          /* accumulated CPU time (microseconds)    */
+    uint64_t     last_in_us;
     uint32_t     switch_count;
     uint32_t     fault_count;
 } tcb_t;
@@ -45,5 +51,7 @@ void     os_task_yield(void);
 void     os_task_delete(uint8_t task_id);
 tcb_t   *os_task_get(uint8_t id);
 uint8_t  os_task_count(void);
+void     os_task_reset_stack(tcb_t *t);
+uint32_t os_task_stack_used_pct(const tcb_t *t);
 
 #endif

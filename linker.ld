@@ -7,6 +7,7 @@ MEMORY
 }
 
 _estack = ORIGIN(SRAM) + LENGTH(SRAM);   /* top of SRAM — initial MSP */
+_Min_Stack_Size = 0x800;                 /* 2 KB reserved for MSP (handlers) */
 
 SECTIONS
 {
@@ -51,11 +52,15 @@ SECTIONS
         _ebss = .;
     } > SRAM
 
-    ._heap :
+    /* Main (MSP) stack used by main() and all exception handlers.
+     * Reserved explicitly so .bss can never silently grow into it. */
+    ._stack (NOLOAD) :
     {
-        . = ALIGN(4);
-        _sheap = .;
-        . = . + 16K;
-        _eheap = .;
+        . = ALIGN(8);
+        _sstack = .;
+        . = . + _Min_Stack_Size;
+        . = ALIGN(8);
     } > SRAM
+
+    ASSERT(_sstack + _Min_Stack_Size <= _estack, "SRAM overflow: no room for MSP stack")
 }

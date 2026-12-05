@@ -13,6 +13,9 @@
 #include "semaphore.h"
 #include "msgqueue.h"
 #include "heap.h"
+#include "sysclock.h"
+#include "mpu.h"
+#include <stddef.h>
 
 /* ---- Shared resources for the demo --------------------------------- */
 static mutex_t     print_mutex;
@@ -44,7 +47,7 @@ static void producer_task(void *arg) {
         int  n = 0;
         uint32_t v = seq;
         if (v == 0) num[n++] = '0';
-        else while (v) { num[n++] = '0' + (v % 10); v /= 10; }
+        else while (v) { num[n++] = (char)('0' + (v % 10)); v /= 10; }
         while (n--) msg[i++] = num[n];
         msg[i] = '\0';
 
@@ -79,21 +82,51 @@ static void stats_task(void *arg) {
         os_task_delay(5000);
         mutex_lock(&print_mutex);
         uart_printf("[stats    ] tasks=%u  heap=%u/%u  ticks=%u\r\n",
-                    os_task_count(),
-                    os_heap_used(), (unsigned)HEAP_SIZE,
+                    os_task_count(), os_heap_used(), (unsigned)HEAP_SIZE,
                     os_get_ticks());
         mutex_unlock(&print_mutex);
     }
 }
 
+/*
+ * A realistic overflow: unbounded recursion with small frames.  Each frame
+ * is well under the 32-byte guard, so the first store past the end of the
+ * stack lands in the guard and the MPU stops it before any neighbouring
+ * memory is touched.  (A single frame larger than the guard could step
+ * over it -- see README "Limitations".)
+ */
+static uint32_t __attribute__((noinline)) recurse(uint32_t depth) {
+    volatile uint32_t pad[3];
+    pad[0] = depth;
+    if (depth == 0xFFFFFFFFu)       /* never true; defeats -Winfinite-recursion */
+        return pad[0];
+    return recurse(depth + 1) + pad[0];
+}
+
 static void stress_task(void *arg) {
     (void)arg;
+    tcb_t *self = os_get_current_task();
+
+    mutex_lock(&print_mutex);
+    uart_printf("[stress   ] online (restarts=%u)\r\n", self->fault_count);
+    mutex_unlock(&print_mutex);
+
     while (1) {
-        if (shell_get_crash_trigger()) {
-            volatile char buf[2048];
-            for (int i = 0; i < 2048; i++)
-                buf[i] = (char)i;
-            (void)buf[0];
+        switch (shell_get_crash_trigger()) {
+        case CRASH_STACK:
+            (void)recurse(0);
+            break;
+        case CRASH_UDF:
+            __asm volatile ("udf #0");
+            break;
+        case CRASH_DIV0: {
+            volatile int zero = 0;
+            volatile int r = 100 / zero;
+            (void)r;
+            break;
+        }
+        default:
+            break;
         }
         os_task_delay(100);
     }
@@ -110,10 +143,10 @@ int main(void) {
     uart_puts(" | |\\  |  __/>  <| |_| \\__ \\  _ <  | || |_| |___) |\r\n");
     uart_puts(" |_| \\_|\\___/_/\\_\\\\__,_|___/_| \\_\\ |_| \\___/|____/ \r\n");
     uart_puts("\r\n");
-    uart_printf(" v%s | ARM Cortex-M3 | MIT License\r\n", NEXUS_VERSION_STR);
+    uart_printf(" v%s | ARM Cortex-M3 @ 50 MHz | MIT License\r\n",
+                NEXUS_VERSION_STR);
     uart_puts(" -----------------------------------------------\r\n\r\n");
     uart_puts(" Initializing kernel...\r\n");
-
     os_init();
 
     mutex_init(&print_mutex);
@@ -132,7 +165,9 @@ int main(void) {
     uart_printf(" %u tasks created. Starting scheduler...\r\n",
                 os_task_count());
     uart_puts(" [KTrace] Kernel event tracer active\r\n");
-    uart_puts(" [Fault]  Stack canary monitor active\r\n\r\n");
+    uart_printf(" [Fault]  %s + PendSV stack-limit + canary sweep\r\n",
+                mpu_available() ? "MPU stack guards" : "(no MPU)");
+    uart_puts("\r\n");
 
     os_start();
 

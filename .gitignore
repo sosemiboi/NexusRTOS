@@ -4,6 +4,8 @@
 *.bin
 *.map
 *.hex
+*.d
+test-run.log
 
 # IDE / editor
 .vscode/

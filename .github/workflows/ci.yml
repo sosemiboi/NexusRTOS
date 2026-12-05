@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi qemu-system-arm make python3
+
+      - name: Build (warnings are errors)
+        run: make CFLAGS_EXTRA=-Werror
+
+      - name: QEMU integration test
+        run: make test
+
+      - name: Upload QEMU transcript
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-transcript
+          path: |
+            test-run.log
+            nexus-rtos.map

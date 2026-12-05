@@ -12,6 +12,9 @@
 #include "os_config.h"
 #include "ktrace.h"
 #include "fault.h"
+#include "mpu.h"
+#include "cortex_m3.h"
+#include <stddef.h>
 
 static volatile uint8_t crash_trigger;
 
@@ -25,55 +28,45 @@ static int str_eq(const char *a, const char *b) {
 static const char *state_name(task_state_t s) {
     switch (s) {
     case TASK_READY:      return "READY";
-    case TASK_RUNNING:    return "RUN  ";
+    case TASK_RUNNING:    return "RUN";
     case TASK_BLOCKED:    return "BLOCK";
-    case TASK_SUSPENDED:  return "SUSP ";
-    case TASK_TERMINATED: return "TERM ";
+    case TASK_SUSPENDED:  return "SUSP";
+    case TASK_TERMINATED: return "TERM";
     }
-    return "?????";
-}
-
-static uint32_t stack_usage(tcb_t *t) {
-    uint32_t unused = 0;
-    for (uint32_t i = STACK_CANARY_WORDS; i < STACK_SIZE; i++) {
-        if (t->stack[i] == 0)
-            unused++;
-        else
-            break;
-    }
-    return ((STACK_SIZE - STACK_CANARY_WORDS - unused) * 100) /
-           (STACK_SIZE - STACK_CANARY_WORDS);
+    return "?";
 }
 
 static void cmd_ps(void) {
-    uart_printf("ID  NAME            PRI  STATE  STACK%%  FAULTS\r\n");
-    uart_printf("--  --------------  ---  -----  ------  ------\r\n");
+    uart_puts("ID  NAME            PRI  STATE  STACK  FAULTS\r\n");
+    uart_puts("--  --------------  ---  -----  -----  ------\r\n");
     for (int i = 0; i < MAX_TASKS; i++) {
         tcb_t *t = os_task_get((uint8_t)i);
         if (t->state == TASK_TERMINATED)
             continue;
-        uart_printf("%d   %-14s  %d    %s  %u%%     %u\r\n",
-                    t->id, t->name, t->priority,
-                    state_name(t->state), stack_usage(t),
-                    t->fault_count);
+        uart_printf("%-2u  %-14s  %3u  %-5s  %3u%%   %u\r\n",
+                    t->id, t->name, t->priority, state_name(t->state),
+                    os_task_stack_used_pct(t), t->fault_count);
     }
 }
 
 static void cmd_top(void) {
-    uint32_t uptime = os_get_ticks();
-    if (uptime == 0) uptime = 1;
+    uint64_t now = os_get_time_us();
+    if (now == 0) now = 1;
 
-    uart_printf("ID  NAME            CPU%%   SWITCHES\r\n");
-    uart_printf("--  --------------  -----  --------\r\n");
+    uart_puts("ID  NAME             CPU%   SWITCHES\r\n");
+    uart_puts("--  --------------  ------  --------\r\n");
     for (int i = 0; i < MAX_TASKS; i++) {
         tcb_t *t = os_task_get((uint8_t)i);
         if (t->state == TASK_TERMINATED)
             continue;
-        uint32_t pct = (t->run_ticks * 100) / uptime;
-        uart_printf("%d   %-14s  %u%%     %u\r\n",
-                    t->id, t->name, pct, t->switch_count);
+        uint64_t run = t->run_us;
+        if (t == os_get_current_task())
+            run += now - t->last_in_us;
+        uint32_t permille = (uint32_t)((run * 1000u) / now);
+        uart_printf("%-2u  %-14s  %3u.%u%%  %u\r\n", t->id, t->name,
+                    permille / 10, permille % 10, t->switch_count);
     }
-    uart_printf("(uptime: %u ticks)\r\n", uptime);
+    uart_printf("(uptime: %u ms)\r\n", (uint32_t)(now / 1000u));
 }
 
 static void cmd_free(void) {
@@ -84,52 +77,103 @@ static void cmd_free(void) {
 
 static void cmd_uptime(void) {
     uint32_t ticks = os_get_ticks();
-    uint32_t sec   = ticks / 1000;
-    uint32_t min   = sec / 60;
-    sec %= 60;
-    uart_printf("Uptime: %u min %u sec (%u ticks)\r\n", min, sec, ticks);
+    uint32_t sec   = ticks / SYSTICK_FREQ_HZ;
+    uart_printf("Uptime: %u min %u sec (%u ticks)\r\n",
+                sec / 60, sec % 60, ticks);
 }
 
 static void cmd_version(void) {
     uart_printf("NexusRTOS v%s\r\n", NEXUS_VERSION_STR);
-    uart_puts("Target : ARM Cortex-M3 (LM3S6965)\r\n");
+    uart_puts("Target : ARM Cortex-M3 (LM3S6965) @ 50 MHz\r\n");
+    uart_printf("MPU    : %s\r\n",
+                mpu_available() ? "stack guards enabled" : "not present");
     uart_puts("License: MIT\r\n");
 }
 
-static void cmd_crash(void) {
-    uart_puts("Triggering deliberate stack overflow on 'stress' task...\r\n");
-    crash_trigger = 1;
+static void cmd_crash(const char *arg) {
+    if (arg == NULL || str_eq(arg, "stack")) {
+        uart_puts("Triggering stack overflow (recursion) on 'stress'...\r\n");
+        crash_trigger = CRASH_STACK;
+    } else if (str_eq(arg, "udf")) {
+        uart_puts("Triggering undefined instruction on 'stress'...\r\n");
+        crash_trigger = CRASH_UDF;
+    } else if (str_eq(arg, "div0")) {
+        uart_puts("Triggering divide-by-zero on 'stress'...\r\n");
+        crash_trigger = CRASH_DIV0;
+    } else {
+        uart_puts("usage: crash [stack|udf|div0]\r\n");
+    }
 }
 
 static void cmd_help(void) {
     uart_puts("Commands:\r\n");
-    uart_puts("  ps       - list active tasks\r\n");
-    uart_puts("  top      - per-task CPU usage\r\n");
-    uart_puts("  free     - heap memory usage\r\n");
-    uart_puts("  uptime   - system uptime\r\n");
-    uart_puts("  trace    - dump kernel event trace\r\n");
-    uart_puts("  fault    - fault history log\r\n");
-    uart_puts("  crash    - trigger test stack overflow\r\n");
-    uart_puts("  version  - kernel version\r\n");
-    uart_puts("  help     - this message\r\n");
+    uart_puts("  ps                  - list tasks (stack = high-water mark)\r\n");
+    uart_puts("  top                 - per-task CPU usage\r\n");
+    uart_puts("  free                - heap memory usage\r\n");
+    uart_puts("  uptime              - system uptime\r\n");
+    uart_puts("  trace [N|faults|clear] - kernel event trace (last N, default 24)\r\n");
+    uart_puts("  fault               - fault history log\r\n");
+    uart_puts("  crash [stack|udf|div0] - inject a fault into 'stress'\r\n");
+    uart_puts("  mpu                 - MPU stack-guard layout\r\n");
+    uart_puts("  version             - kernel version\r\n");
+    uart_puts("  reboot              - system reset\r\n");
+    uart_puts("  help                - this message\r\n");
 }
 
-static void shell_exec(const char *cmd) {
-    if      (str_eq(cmd, "ps"))      cmd_ps();
-    else if (str_eq(cmd, "top"))     cmd_top();
-    else if (str_eq(cmd, "free"))    cmd_free();
-    else if (str_eq(cmd, "uptime"))  cmd_uptime();
-    else if (str_eq(cmd, "trace"))   ktrace_dump();
-    else if (str_eq(cmd, "fault"))   fault_dump();
-    else if (str_eq(cmd, "crash"))   cmd_crash();
-    else if (str_eq(cmd, "version")) cmd_version();
-    else if (str_eq(cmd, "help"))    cmd_help();
-    else    uart_printf("nexus: unknown command '%s'\r\n", cmd);
+static uint32_t parse_uint(const char *s, uint32_t dflt) {
+    if (s == NULL || *s < '0' || *s > '9')
+        return dflt;
+    uint32_t v = 0;
+    while (*s >= '0' && *s <= '9')
+        v = v * 10u + (uint32_t)(*s++ - '0');
+    return v;
+}
+
+static void shell_exec(char *line) {
+    /* split "cmd arg" */
+    char *arg = NULL;
+    for (char *p = line; *p; p++) {
+        if (*p == ' ') {
+            *p = '\0';
+            arg = p + 1;
+            while (*arg == ' ') arg++;
+            if (*arg == '\0') arg = NULL;
+            break;
+        }
+    }
+
+    if      (str_eq(line, "ps"))      cmd_ps();
+    else if (str_eq(line, "top"))     cmd_top();
+    else if (str_eq(line, "free"))    cmd_free();
+    else if (str_eq(line, "uptime"))  cmd_uptime();
+    else if (str_eq(line, "trace")) {
+        if (arg && str_eq(arg, "clear")) {
+            ktrace_clear();
+            uart_puts("Trace buffer cleared.\r\n");
+        } else if (arg && str_eq(arg, "faults")) {
+            ktrace_dump(TRACE_BUF_SIZE, TRACE_FAULTS);
+        } else {
+            ktrace_dump(parse_uint(arg, 24), TRACE_ALL);
+        }
+    }
+    else if (str_eq(line, "fault"))   fault_dump();
+    else if (str_eq(line, "crash"))   cmd_crash(arg);
+    else if (str_eq(line, "mpu"))     mpu_dump();
+    else if (str_eq(line, "version")) cmd_version();
+    else if (str_eq(line, "reboot")) {
+        uart_puts("Rebooting...\r\n");
+        SCB_AIRCR = SCB_AIRCR_RESET;
+        while (1) ;
+    }
+    else if (str_eq(line, "help"))    cmd_help();
+    else    uart_printf("nexus: unknown command '%s'\r\n", line);
 }
 
 uint8_t shell_get_crash_trigger(void) {
+    uint32_t key = irq_save();
     uint8_t v = crash_trigger;
-    crash_trigger = 0;
+    crash_trigger = CRASH_NONE;
+    irq_restore(key);
     return v;
 }
 
@@ -138,33 +182,33 @@ void shell_task(void *arg) {
     char line[64];
     int  pos = 0;
 
+    /* Characters now arrive by interrupt; uart_getc() sleeps on a
+     * semaphore, so the shell no longer starves lower-priority tasks. */
+    uart_enable_rx_irq();
+
     uart_puts("\r\n +-------------------------------+\r\n");
-    uart_printf(" |  NexusRTOS Shell v%s         |\r\n", NEXUS_VERSION_STR);
-    uart_puts(" |  Type 'help' for commands    |\r\n");
+    uart_printf(" |  NexusRTOS Shell v%-12s|\r\n", NEXUS_VERSION_STR);
+    uart_puts(" |  Type 'help' for commands     |\r\n");
     uart_puts(" +-------------------------------+\r\n");
     uart_puts("nexus> ");
 
     while (1) {
-        if (uart_available()) {
-            char c = uart_getc();
-            if (c == '\r' || c == '\n') {
-                uart_puts("\r\n");
-                line[pos] = '\0';
-                if (pos > 0)
-                    shell_exec(line);
-                pos = 0;
-                uart_puts("nexus> ");
-            } else if (c == '\b' || c == 127) {
-                if (pos > 0) {
-                    pos--;
-                    uart_puts("\b \b");
-                }
-            } else if (pos < (int)sizeof(line) - 1) {
-                line[pos++] = c;
-                uart_putc(c);
+        char c = uart_getc();
+        if (c == '\r' || c == '\n') {
+            uart_puts("\r\n");
+            line[pos] = '\0';
+            if (pos > 0)
+                shell_exec(line);
+            pos = 0;
+            uart_puts("nexus> ");
+        } else if (c == '\b' || c == 127) {
+            if (pos > 0) {
+                pos--;
+                uart_puts("\b \b");
             }
-        } else {
-            os_task_yield();
+        } else if (c >= ' ' && pos < (int)sizeof(line) - 1) {
+            line[pos++] = c;
+            uart_putc(c);
         }
     }
 }

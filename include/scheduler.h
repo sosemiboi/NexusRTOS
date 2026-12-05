@@ -17,7 +17,15 @@ void    os_schedule(void);       /* called from PendSV -- picks next task */
 void    os_ready_queue_add(tcb_t *task);
 void    os_ready_queue_remove(tcb_t *task);
 tcb_t  *os_get_current_task(void);
-uint32_t os_get_tick_count(void);
+void    os_task_count_inc(void);
 void    os_task_count_dec(void);
+
+/* Priority-ordered wait queues shared by mutex / semaphore / msgqueue.
+ * All of these must be called with IRQs masked. */
+void    os_waitq_insert(tcb_t **q, tcb_t *t);
+tcb_t  *os_waitq_pop(tcb_t **q);
+void    os_block_current(tcb_t **q);
+void    os_wake(tcb_t *t);
+void    os_task_set_priority(tcb_t *t, uint8_t prio);
 
 #endif

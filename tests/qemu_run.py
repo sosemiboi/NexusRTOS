@@ -113,7 +113,15 @@ def scenario(t):
     ok &= t.expect(r"online \(restarts=2\)", 15)
     t.send("crash div0", wait_prompt=False)
     ok &= t.expect(r"online \(restarts=3\)", 15)
+
+    # Crash while holding the print mutex: recovery must free it, or every
+    # task that prints deadlocks (the heartbeat check below would hang).
+    t.send("crash lock", wait_prompt=False)
+    ok &= t.expect(r"online \(restarts=4\)", 15)
     ok &= t.send("trace faults")   # before the 256-entry ring wraps
+
+    # Timed waits on semaphore, queue and mutex (incl. PI on timeout).
+    ok &= t.send("ipc", timeout=20)
 
     # The rest of the system must keep running afterwards.
     ok &= t.expect(r"\[heartbeat\] tick \d+", 20)
@@ -131,7 +139,7 @@ def scenario(t):
 
 CHECKS = [
     ("kernel boots",               r"Starting scheduler"),
-    ("shell banner",               r"NexusRTOS Shell v1\.1\.0"),
+    ("shell banner",               r"NexusRTOS Shell v1\.2\.0"),
     ("heartbeat task runs",        r"\[heartbeat\] tick 2"),
     ("producer sends",             r"\[producer \] sent: msg#2"),
     ("consumer receives",          r"\[consumer \] recv: msg#1"),
@@ -143,10 +151,21 @@ CHECKS = [
     ("MPU catches stack overflow", r"MPU stack guard hit at 0x2000"),
     ("UsageFault: undefined instr", r"USAGE fault in task 'stress'.*undefined"),
     ("UsageFault: divide by zero", r"USAGE fault in task 'stress'.*divide by zero"),
-    ("restart #3 from entry",      r"auto-restarted \(crash #3\)"),
-    ("fault log: 3 records",       r"\(3 faults recorded\)"),
+    ("restart #4 from entry",      r"auto-restarted \(crash #4\)"),
+    ("crash frees held mutex",     r"released 1 mutex held by 'stress'"),
+    ("no deadlock after lock crash", r"crash #4\)[\s\S]*\[heartbeat\] tick"),
+    ("trace: mutex release event", r"MTX_RLS\s+stress"),
+    ("sem wait times out",         r"sem   wait  empty,  50 ms : TIMEOUT after 5\d ms"),
+    ("sem wait succeeds if posted", r"sem   wait  posted        : OK"),
+    ("mq recv times out",          r"mq    recv  empty,  20 ms : TIMEOUT after 2\d ms"),
+    ("mq send times out when full", r"mq    send  full,   20 ms : TIMEOUT after 2\d ms"),
+    ("mq keeps data",              r"mq    recv  full          : OK \(value 42\)"),
+    ("mutex lock times out",       r"mutex lock  held,   50 ms : TIMEOUT after 5\d ms"),
+    ("PI boost, dropped on timeout", r"'stress' 1 -> 4 while we waited, back to 1"),
+    ("mutex handed over on unlock", r"mutex lock  held, 1000 ms : OK "),
+    ("fault log: 4 records",       r"\(4 faults recorded\)"),
     ("fault log: UDF has real PC", r"USAGE\s+6\s+0x0000[0-9a-f]{4}(?<!0x00000000)"),
-    ("ps: stress shows 3 faults",  r"^6   stress            1  \w+\s+\d+%\s+3$"),
+    ("ps: stress shows 4 faults",  r"^6   stress            1  \w+\s+\d+%\s+4$"),
     ("trace: restart events",      r"RESTART\s+stress"),
     ("unknown cmd handled",        r"unknown command 'bogus'"),
     ("reboot brings system back",  r"Rebooting\.\.\.[\s\S]*Initializing kernel"),

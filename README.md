@@ -30,15 +30,16 @@ The kernel provides preemptive multitasking, synchronization primitives, dynamic
 | **Scheduler** | Priority-based preemptive, round-robin at equal priority; O(1) task selection via a ready bitmap + `CLZ` |
 | **Context Switch** | PendSV-based, hand-written Thumb-2 assembly, with a per-switch stack-limit check |
 | **MPU Stack Guards** | 32-byte no-access PMSAv7 region at the bottom of the running task's stack, reprogrammed every switch -- overflow faults on the *first* bad store |
-| **Fault Containment** | HardFault / MemManage / BusFault / UsageFault decoded (CFSR, MMFAR, BFAR); faulting task is restarted from its entry point or terminated, the rest of the system keeps running; faults in kernel context panic loudly |
-| **Mutexes** | Recursive, priority inheritance, priority-ordered wait queue, direct ownership hand-off |
+| **Fault Containment** | HardFault / MemManage / BusFault / UsageFault decoded (CFSR, MMFAR, BFAR); faulting task is restarted from its entry point or terminated, **mutexes it held are released and it is unlinked from every wait queue**, the rest of the system keeps running; faults in kernel context panic loudly |
+| **Mutexes** | Recursive, priority inheritance (recomputed when a waiter times out), priority-ordered wait queue, direct ownership hand-off, per-task ownership list |
+| **Timeouts** | `sem_wait_timeout`, `mutex_lock_timeout`, `mq_send_timeout`, `mq_recv_timeout` return `OS_ERR_TIMEOUT` after N ticks; `OS_NO_WAIT` / `OS_WAIT_FOREVER` |
 | **Semaphores** | Counting, ISR-safe `sem_post` |
 | **Message Queues** | Fixed-size ring-buffer IPC with blocking send/receive |
 | **Heap Allocator** | First-fit, block splitting, full coalescing, double-free / foreign-pointer rejection |
 | **KTrace** | Ring-buffer kernel event tracer with per-event-type filtering |
 | **CPU Profiler** | Microsecond-resolution per-task CPU time (SysTick sub-tick interpolation) |
 | **UART Driver** | Interrupt-driven RX into a ring buffer + semaphore; `printf` with width / `-` / `0` flags |
-| **Debug Shell** | `ps`, `top`, `free`, `uptime`, `trace`, `fault`, `crash`, `mpu`, `version`, `reboot` |
+| **Debug Shell** | `ps`, `top`, `free`, `uptime`, `trace`, `fault`, `crash`, `ipc`, `mpu`, `version`, `reboot` |
 
 ---
 
@@ -88,7 +89,7 @@ On Windows, if `python3` is not on `PATH`: `make test PYTHON=python`.
 Real output, captured by `tests/qemu_run.py`:
 
 ```
- v1.1.0 | ARM Cortex-M3 @ 50 MHz | MIT License
+ v1.2.0 | ARM Cortex-M3 @ 50 MHz | MIT License
  -----------------------------------------------
 
  Initializing kernel...
@@ -253,7 +254,8 @@ nexus-rtos/
 | `uptime` | System uptime |
 | `trace [N\|faults\|clear]` | Last N kernel events (default 24), only fault events, or clear |
 | `fault` | Fault history: tick, kind, task, PC, fault address, CFSR |
-| `crash [stack\|udf\|div0]` | Inject a stack overflow / undefined instruction / divide-by-zero into `stress` |
+| `crash [stack\|udf\|div0\|lock]` | Inject a stack overflow / undefined instruction / divide-by-zero into `stress`, or crash it while it holds the print mutex |
+| `ipc` | Live self-test of the timed waits: semaphore, queue full/empty, and a mutex held by `stress` (shows the priority-inheritance boost and its removal on timeout) |
 | `mpu` | MPU configuration and every task's guard region |
 | `version` | Kernel version and target |
 | `reboot` | System reset via `AIRCR.SYSRESETREQ` |
@@ -297,13 +299,17 @@ All detectors funnel into one path:
 1. The detector records the fault (`fault` log + KTrace) and sets `t->fault_pending`.
 2. For a hardware fault from task context, the handler points PSP at a small trampoline frame, so the exception return never touches the broken stack, and pends PendSV.
 3. PendSV sees `fault_pending` and **does not save** the dead context.
-4. `os_schedule()` calls `fault_recover_task()`: a restartable task gets a freshly painted stack and a new frame at its entry point; any other task is terminated.
+4. `os_schedule()` calls `fault_recover_task()`, which first calls `os_task_detach()`: the task leaves its ready or wait queue, its pending timeout is cancelled, and every mutex it owns is handed to that mutex's next waiter (`[FAULT] released 1 mutex held by 'stress'`). Then a restartable task gets a freshly painted stack and a new frame at its entry point; any other task is terminated. `os_task_delete()` uses the same detach step.
 
 A fault in handler mode (kernel code) is not recoverable and halts with a `[PANIC]` message.
 
 ### Priority Inheritance
 
-When a higher-priority task blocks on a mutex, the owner is boosted to the waiter's priority. On unlock, ownership passes directly to the highest-priority waiter, which inherits from any remaining waiters. Wait queues are priority-ordered, FIFO among equals.
+When a higher-priority task blocks on a mutex, the owner is boosted to the waiter's priority. Each task keeps a list of the mutexes it owns, and its effective priority is always `max(base, highest waiter on any owned mutex)`. That value is recomputed on unlock, when ownership is handed over, and when a waiter gives up because its timeout expired, so a boost never outlives the waiter that caused it. On unlock, ownership passes directly to the highest-priority waiter. Wait queues are priority-ordered, FIFO among equals.
+
+### Timeouts
+
+A timed wait puts the task on the object's wait queue *and* sets its tick countdown. Whichever comes first wins: the event (`sem_post`, `mutex_unlock`, a queue slot) pops the task and cancels the countdown, or SysTick reaches zero, removes the task from the wait queue, sets `timed_out` and wakes it. Both run with interrupts masked, so the two can never both happen. Message-queue waits loop, so they re-block for the time that is left.
 
 ### Memory Layout
 
@@ -317,7 +323,8 @@ When a higher-priority task blocks on a mutex, the owner is boosted to the waite
 ### Limitations
 
 - **Large stack frames can step over the guard.** A single function frame larger than 32 bytes whose *first* store lands below the guard writes into the next stack down before any check fires. GCC's `-Wstack-usage=256` flags large frames at build time. ARMv8-M's `PSPLIM` removes this limit in hardware.
-- **No kernel-object cleanup on restart.** A task restarted while holding a mutex or waiting on a queue leaves that object inconsistent.
+- **Semaphores have no owner.** A crashed task's mutexes are released, but a semaphore unit it was "holding" by convention cannot be returned automatically.
+- **Priority inheritance is one level deep.** If the boosted owner is itself blocked on another mutex, that second owner is not boosted (no transitive inheritance).
 - **All tasks run privileged.** The MPU currently guards stacks only. See the roadmap.
 - **QEMU timing is not cycle-accurate.** `make test` uses `-icount` so runs are deterministic; with the host clock (`--realtime`), Windows QEMU runs the guest clock noticeably slower than wall time.
 
@@ -325,7 +332,7 @@ When a higher-priority task blocks on a mutex, the owner is boosted to the waite
 
 ## Testing
 
-`tests/qemu_run.py` boots the image, waits for specific output (it never sleeps a fixed time), and drives the shell. It runs all commands, injects all three fault kinds, waits for the system to keep producing output, reboots, and then asserts 22 properties of the transcript. Examples: aligned `ps` columns, `MPU stack guard hit`, three restarts, a real PC for the UDF fault, no `[PANIC]`, no raw `%`-specifiers.
+`tests/qemu_run.py` boots the image, waits for specific output (it never sleeps a fixed time), and drives the shell. It runs all commands, injects four faults (including a crash while holding the print mutex), runs the `ipc` timeout self-test, waits for the system to keep producing output, reboots, and then asserts 33 properties of the transcript. Examples: aligned `ps` columns, `MPU stack guard hit`, a real PC for the UDF fault, the held mutex released and no deadlock afterwards, each timed wait expiring after the right number of ms, the PI boost to 4 dropping back to 1 on timeout, no `[PANIC]`, no raw `%`-specifiers.
 
 ```bash
 make test                               # deterministic (-icount), ~2 s
@@ -378,8 +385,9 @@ Following the compartmentalization blueprint (OPEC-style isolation on QEMU's MPU
 - [x] Phase 3 -- MemManage/BusFault/UsageFault wired into contained recovery
 - [ ] Phase 1 -- unprivileged tasks + SVC system-call layer
 - [ ] Phase 2 (rest) -- per-task stack / data / peripheral regions
-- [ ] Kernel-object cleanup on restart (release held mutexes, unlink from wait queues)
-- [ ] Blocking calls with timeouts; delta-list delay queue (O(1) tick)
+- [x] Kernel-object cleanup on restart (release held mutexes, unlink from wait queues)
+- [x] Blocking calls with timeouts
+- [ ] Delta-list delay queue (O(1) tick), transitive priority inheritance
 
 ---
 

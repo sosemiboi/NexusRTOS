@@ -11,6 +11,7 @@
   <img src="https://img.shields.io/badge/arch-ARM_Cortex--M3-blue" alt="Architecture" />
   <img src="https://img.shields.io/badge/lang-C_|_ARM_ASM-green" alt="Language" />
   <img src="https://img.shields.io/badge/platform-QEMU-orange" alt="Platform" />
+  <img src="https://img.shields.io/badge/tests-QEMU_integration-brightgreen" alt="Tests" />
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="License" />
 </p>
 
@@ -20,23 +21,24 @@
 
 NexusRTOS is an RTOS kernel built from the ground up for the ARM Cortex-M3 (TI LM3S6965 Stellaris). It runs entirely in QEMU -- no physical hardware required.
 
-The kernel provides preemptive multitasking, synchronization primitives, dynamic memory, fault recovery, and runtime instrumentation, all in about 2000 lines of freestanding C and ARM Thumb-2 assembly with zero library dependencies.
+The kernel provides preemptive multitasking, synchronization primitives, dynamic memory, **hardware-enforced stack protection with fault containment and automatic task restart**, and runtime instrumentation, in freestanding C and ARM Thumb-2 assembly with no library dependencies. Every feature below is exercised by a scripted QEMU integration test (`make test`) that runs in CI.
 
 ### Features
 
 | Component | Description |
 |:--|:--|
-| **Scheduler** | Priority-based preemptive scheduling with round-robin at equal priority levels |
-| **Context Switch** | PendSV-based, hand-written ARM Thumb-2 assembly |
-| **Mutexes** | Binary lock with priority inheritance protocol |
-| **Semaphores** | Counting semaphore with blocking wait/post |
+| **Scheduler** | Priority-based preemptive, round-robin at equal priority; O(1) task selection via a ready bitmap + `CLZ` |
+| **Context Switch** | PendSV-based, hand-written Thumb-2 assembly, with a per-switch stack-limit check |
+| **MPU Stack Guards** | 32-byte no-access PMSAv7 region at the bottom of the running task's stack, reprogrammed every switch -- overflow faults on the *first* bad store |
+| **Fault Containment** | HardFault / MemManage / BusFault / UsageFault decoded (CFSR, MMFAR, BFAR); faulting task is restarted from its entry point or terminated, the rest of the system keeps running; faults in kernel context panic loudly |
+| **Mutexes** | Recursive, priority inheritance, priority-ordered wait queue, direct ownership hand-off |
+| **Semaphores** | Counting, ISR-safe `sem_post` |
 | **Message Queues** | Fixed-size ring-buffer IPC with blocking send/receive |
-| **Heap Allocator** | First-fit with block splitting and forward coalescing |
-| **KTrace** | Lockless ring-buffer kernel event tracer (context switches, mutex ops, faults) |
-| **Fault Recovery** | Stack canary detection, HardFault handling, and automatic task restart |
-| **CPU Profiler** | Per-task run-time tracking with `top`-style shell output |
-| **UART Driver** | Polled UART0 with minimal `printf` (no libc) |
-| **Debug Shell** | Interactive CLI: `ps`, `top`, `free`, `uptime`, `trace`, `fault`, `crash` |
+| **Heap Allocator** | First-fit, block splitting, full coalescing, double-free / foreign-pointer rejection |
+| **KTrace** | Ring-buffer kernel event tracer with per-event-type filtering |
+| **CPU Profiler** | Microsecond-resolution per-task CPU time (SysTick sub-tick interpolation) |
+| **UART Driver** | Interrupt-driven RX into a ring buffer + semaphore; `printf` with width / `-` / `0` flags |
+| **Debug Shell** | `ps`, `top`, `free`, `uptime`, `trace`, `fault`, `crash`, `mpu`, `version`, `reboot` |
 
 ---
 
@@ -49,19 +51,20 @@ The kernel provides preemptive multitasking, synchronization primitives, dynamic
 | `arm-none-eabi-gcc` | ARM cross-compiler |
 | `qemu-system-arm` | Cortex-M3 emulator |
 | `make` | Build system |
+| `python3` | Integration test harness (`make test`) |
 | `arm-none-eabi-gdb` | Debugger (optional) |
 
 <details>
 <summary><strong>Installation</strong></summary>
 
-**MSYS2 (Windows):**
+**MSYS2 (Windows, UCRT64 shell):**
 ```bash
-pacman -S mingw-w64-x86_64-arm-none-eabi-gcc mingw-w64-x86_64-qemu-system-arm make
+pacman -S make mingw-w64-ucrt-x86_64-arm-none-eabi-gcc mingw-w64-ucrt-x86_64-qemu
 ```
 
 **Ubuntu / WSL:**
 ```bash
-sudo apt install gcc-arm-none-eabi qemu-system-arm make
+sudo apt install gcc-arm-none-eabi qemu-system-arm make python3
 ```
 
 **macOS:**
@@ -70,78 +73,95 @@ brew install arm-none-eabi-gcc qemu
 ```
 </details>
 
-### Build & Run
+### Build, Run, Test
 
 ```bash
-make        # compile
-make run    # launch on QEMU
+make          # compile (prints flash/RAM usage)
+make run      # launch on QEMU -- Ctrl+A then X to exit
+make test     # scripted QEMU session + 22 assertions (what CI runs)
 ```
 
-Press `Ctrl+A` then `X` to exit QEMU.
+On Windows, if `python3` is not on `PATH`: `make test PYTHON=python`.
 
 ### Example Session
 
-```
-  _   _                     ____  _____ ___  ____
- | \ | | _____  ___   _ ___|  _ \|_   _/ _ \/ ___|
- |  \| |/ _ \ \/ / | | / __| |_) | | || | | \___ \
- | |\  |  __/>  <| |_| \__ \  _ <  | || |_| |___) |
- |_| \_|\___/_/\_\\__,_|___/_| \_\ |_|  \___/|____/
+Real output, captured by `tests/qemu_run.py`:
 
- v1.0.0 | ARM Cortex-M3 | MIT License
+```
+ v1.1.0 | ARM Cortex-M3 @ 50 MHz | MIT License
  -----------------------------------------------
 
  Initializing kernel...
  7 tasks created. Starting scheduler...
  [KTrace] Kernel event tracer active
- [Fault]  Stack canary monitor active
+ [Fault]  MPU stack guards + PendSV stack-limit + canary sweep
+
+nexus> [producer ] sent: msg#0
+[consumer ] recv: msg#0
+[heartbeat] tick 0
+[stress   ] online (restarts=0)
 
 nexus> ps
-ID  NAME            PRI  STATE  STACK%  FAULTS
---  --------------  ---  -----  ------  ------
-0   idle            0    READY  0%      0
-1   heartbeat       2    BLOCK  8%      0
-2   producer        3    BLOCK  15%     0
-3   consumer        3    BLOCK  10%     0
-4   stats           1    BLOCK  5%      0
-5   shell           4    RUN    20%     0
-6   stress          1    BLOCK  2%      0
+ID  NAME            PRI  STATE  STACK  FAULTS
+--  --------------  ---  -----  -----  ------
+0   idle              0  READY    3%   0
+1   heartbeat         2  BLOCK    5%   0
+2   producer          3  BLOCK    8%   0
+3   consumer          3  BLOCK    6%   0
+4   stats             1  BLOCK    4%   0
+5   shell             4  RUN     11%   0
+6   stress            1  BLOCK    6%   0
 
-nexus> top
-ID  NAME            CPU%   SWITCHES
---  --------------  -----  --------
-0   idle            72%    1580
-1   heartbeat       3%     12
-2   producer        5%     15
-3   consumer        4%     10
-4   stats           1%     2
-5   shell           14%    45
-6   stress          1%     130
-(uptime: 12845 ticks)
+nexus> mpu
+MPU: 8 regions, CTRL=0x00000005 (ENABLE|PRIVDEFENA)
+Guard region 7: RBAR=0x20003007 RASR=0x10000009 (32 B, no access, XN)
+ID  NAME            GUARD (no access)        STACK TOP
+--  --------------  -----------------------  ----------
+0   idle            0x20000800-0x2000081f  0x20001000
+...
+6   stress          0x20003800-0x2000381f  0x20004000
 
 nexus> crash
-Triggering deliberate stack overflow on 'stress' task...
+Triggering stack overflow (recursion) on 'stress'...
+[FAULT] MPU fault in task 'stress' (id=6): stacking hit MPU region
+[FAULT] MPU stack guard hit at 0x20003808 (guard 0x20003800-0x2000381f)
+[FAULT] task 'stress' auto-restarted (crash #1)
+[stress   ] online (restarts=1)
 
-[FAULT] Stack overflow: task 'stress' (id=6)
-[FAULT] Task 'stress' auto-restarted (crash #1)
+nexus> crash udf
+[FAULT] USAGE fault in task 'stress' (id=6): undefined instruction
+[FAULT] PC=0x00001f96 addr=0x00001f7d CFSR=0x00010000
+[FAULT] task 'stress' auto-restarted (crash #2)
+[stress   ] online (restarts=2)
+
+nexus> crash div0
+[FAULT] USAGE fault in task 'stress' (id=6): divide by zero
+[FAULT] PC=0x00001f9e addr=0x00001f7d CFSR=0x02000000
+[FAULT] task 'stress' auto-restarted (crash #3)
+[stress   ] online (restarts=3)
 
 nexus> fault
-TICK       TYPE       TID  PC          LR
----------  ---------  ---  ----------  ----------
-12845      STK_OVF    6    0x0         0x0
-(1 faults total)
+TICK      TYPE     TID  PC          ADDR        CFSR
+--------  -------  ---  ----------  ----------  ----------
+2300      MPU        6  0x00000000  0x20003808  0x00000092
+2600      USAGE      6  0x00001f96  0x00001f7d  0x00010000
+3000      USAGE      6  0x00001f9e  0x00001f7d  0x02000000
+(3 faults recorded)
 
-nexus> trace
-TICK       EVENT      TID  EXTRA
----------  --------   ---  -----
-12840      SWITCH       5    0
-12841      MTX_LOCK     5    0
-12842      DELAY        5    100
-12843      SWITCH       1    5
-12844      STK_OVF      6    0
-12845      RESTART      6    1
-(6 events total, showing last 6)
+nexus> trace faults
+TICK      EVENT     TASK            EXTRA
+--------  --------  --------------  -----
+2300      MPU_FLT   stress          14344
+2300      RESTART   stress          1
+2600      FAULT     stress          8061
+2600      RESTART   stress          2
+3000      FAULT     stress          8061
+3000      RESTART   stress          3
+
+[stats    ] tasks=7  heap=0/16384  ticks=5000
 ```
+
+The MPU fault's PC is `0` on purpose: the exception-entry push itself hit the guard (`MSTKERR`), so there is no valid stacked frame to read.
 
 ---
 
@@ -159,37 +179,30 @@ TICK       EVENT      TID  EXTRA
    |   mutex.c   |   | semaphore.c |   |  msgqueue.c  |
    |  (pri-inh)  |   |  (counting) |   |  (ring buf)  |
    +------+------+   +------+------+   +-------+------+
-          |                  |                  |
           +------------------+------------------+
-                             |
+                             |   priority-ordered wait queues
                +-------------+-------------+
-               |             |             |
-      +--------+--------+   |   +---------+--------+
-      |   scheduler.c   |   |   |    ktrace.c      |
-      |  (ready queues) |   |   | (event tracer)   |
-      |  (CPU profiler) |   |   +------------------+
-      +--------+---------+  |
-               |             |
-               |   +---------+--------+
-               |   |    fault.c       |
-               |   | (canary checks)  |
-               |   | (auto-recovery)  |
-               |   +------------------+
-               |
+      +--------+--------+         +---------+--------+
+      |   scheduler.c   |         |    ktrace.c      |
+      | (bitmap + CLZ)  |         | (event tracer)   |
+      | (CPU profiler)  |         +------------------+
+      +--------+--------+
+               |          +------------------+   +-----------+
+               +----------+    fault.c       +---+   mpu.c   |
+               |          | (decode/contain/ |   | (stack    |
+               |          |  restart)        |   |  guards)  |
+               |          +------------------+   +-----------+
   +------------+-------------+
-  |                          |
-  +--------+--------+ +-----+----------+
+  +--------+---------+ +-----+----------+
   | context_switch.s | |   sysclock.c   |
-  | (PendSV handler) | | (SysTick ISR) |
-  | (HardFault hndl) | | (canary scan) |
-  +--------+---------+ +-------+-------+
-           |                    |
-  +--------+-------------------+--------+
-  |              Hardware Abstraction   |
-  |  startup.c  |  uart.c  |  cortex_m3.h  |
-  +---------------------------------------------+
-  |         ARM Cortex-M3 (QEMU LM3S6965)      |
-  +---------------------------------------------+
+  | (PendSV + limit) | | (SysTick, us   |
+  | (fault entry)    | |  clock, canary)|
+  +--------+---------+ +-------+--------+
+  +--------+-------------------+--------------+
+  |  startup.c (vectors, PLL) | uart.c (IRQ)  |
+  +-------------------------------------------+
+  |        ARM Cortex-M3 (QEMU LM3S6965)      |
+  +-------------------------------------------+
 ```
 
 ---
@@ -198,45 +211,34 @@ TICK       EVENT      TID  EXTRA
 
 ```
 nexus-rtos/
-├── Makefile              Build system
-├── linker.ld             Memory layout for LM3S6965
-├── LICENSE               MIT License
-├── .gdbinit              GDB auto-connect script
+├── Makefile              Build / run / test / debug
+├── linker.ld             Memory layout; reserves the MSP stack explicitly
+├── .github/workflows/    CI: build with -Werror, run QEMU integration test
+├── tests/qemu_run.py     Expect-style QEMU harness + assertions
 │
 ├── include/
-│   ├── os_config.h       Kernel configuration (tasks, stack, canaries, trace)
-│   ├── cortex_m3.h       Register definitions & intrinsics
+│   ├── os_config.h       Kernel configuration
+│   ├── cortex_m3.h       Register definitions, intrinsics, irq_save/restore
 │   ├── task.h            Task Control Block & API
-│   ├── scheduler.h       Scheduler API
-│   ├── mutex.h           Mutex with priority inheritance
-│   ├── semaphore.h       Counting semaphore
-│   ├── msgqueue.h        Message queue (IPC)
-│   ├── heap.h            Dynamic memory allocator
-│   ├── sysclock.h        System clock API
-│   ├── uart.h            UART driver API
-│   ├── shell.h           Debug shell
-│   ├── ktrace.h          Kernel event tracer
-│   └── fault.h           Fault detection & recovery
+│   ├── scheduler.h       Scheduler + wait-queue API
+│   ├── mpu.h             MPU stack-guard driver
+│   ├── fault.h           Fault kinds, recovery API
+│   └── ...               mutex, semaphore, msgqueue, heap, sysclock, uart, shell, ktrace
 │
 ├── src/
-│   ├── startup.c         Vector table & C runtime init
-│   ├── context_switch.s  PendSV + HardFault handlers (ARM Thumb-2)
-│   ├── scheduler.c       Kernel core, ready queues, CPU time accounting
-│   ├── task.c            Task creation (with stack canaries), delay, yield
-│   ├── sysclock.c        SysTick ISR, tick management, canary scanning
-│   ├── mutex.c           Mutex with priority inheritance
-│   ├── semaphore.c       Counting semaphore
-│   ├── msgqueue.c        Ring-buffer message queue
-│   ├── heap.c            First-fit allocator
-│   ├── uart.c            UART0 driver with minimal printf
-│   ├── shell.c           Debug shell (ps, top, trace, fault, crash)
-│   ├── ktrace.c          Lockless ring-buffer event tracer
-│   ├── fault.c           Stack overflow detection & auto-recovery
-│   └── main.c            Demo application
+│   ├── startup.c         Vector table (16 + 43 IRQs), PLL to 50 MHz, C runtime init
+│   ├── context_switch.s  PendSV (with stack-limit check) + shared fault entry
+│   ├── scheduler.c       O(1) ready queues, wait queues, CPU accounting
+│   ├── task.c            Task creation, stacks (2 KB aligned), delay, delete
+│   ├── fault.c           Fault decode, containment, restart
+│   ├── mpu.c             PMSAv7 guard region
+│   ├── sysclock.c        SysTick ISR, microsecond clock, canary sweep
+│   ├── uart.c            IRQ-driven RX, printf
+│   ├── shell.c           Debug shell
+│   └── ...               mutex, semaphore, msgqueue, heap, ktrace, main
 │
 ├── scripts/              Launch scripts (.bat / .sh)
-└── notes/
-    └── notes.pdf         23-chapter reference guide
+└── notes/notes.pdf       Reference guide
 ```
 
 ---
@@ -245,14 +247,16 @@ nexus-rtos/
 
 | Command | Description |
 |:--|:--|
-| `ps` | List tasks with priority, state, stack usage, and fault count |
-| `top` | Per-task CPU usage and context-switch count |
-| `free` | Heap memory usage |
+| `ps` | Tasks with priority, state, stack high-water mark, fault count |
+| `top` | Per-task CPU % (0.1% resolution) and context-switch count |
+| `free` | Heap usage |
 | `uptime` | System uptime |
-| `trace` | Dump the last 32 kernel trace events |
-| `fault` | Fault history log |
-| `crash` | Trigger a test stack overflow (stress task auto-recovers) |
+| `trace [N\|faults\|clear]` | Last N kernel events (default 24), only fault events, or clear |
+| `fault` | Fault history: tick, kind, task, PC, fault address, CFSR |
+| `crash [stack\|udf\|div0]` | Inject a stack overflow / undefined instruction / divide-by-zero into `stress` |
+| `mpu` | MPU configuration and every task's guard region |
 | `version` | Kernel version and target |
+| `reboot` | System reset via `AIRCR.SYSRESETREQ` |
 | `help` | List commands |
 
 ---
@@ -261,33 +265,73 @@ nexus-rtos/
 
 ### Context Switching
 
-The PendSV handler (set to the lowest exception priority) performs context switches:
+PendSV (lowest exception priority) performs every switch:
 
-1. Hardware saves `{R0-R3, R12, LR, PC, xPSR}` onto the current task's stack (PSP)
-2. PendSV saves `{R4-R11}` via `STMDB`
-3. `os_schedule()` selects the highest-priority ready task and accounts CPU time
-4. KTrace records a `SWITCH` event
-5. PendSV restores `{R4-R11}` via `LDMIA`
-6. Exception return (`BX LR` with `EXC_RETURN = 0xFFFFFFFD`) restores the hardware frame
+1. Hardware stacks `{R0-R3, R12, LR, PC, xPSR}` on the task's PSP.
+2. If the task is marked `fault_pending`, its context is dead: skip the save.
+3. **Stack-limit check:** if saving `{R4-R11}` would cross into the guard, mark the task overflowed instead of saving (works even without an MPU).
+4. `STMDB` saves `{R4-R11}`; `os_schedule()` accounts CPU time, picks the highest-priority ready task with one `CLZ`, and reprograms the MPU guard.
+5. `LDMIA` restores `{R4-R11}`; exception return restores the hardware frame.
 
-### Fault Recovery
+### Stack Layout and Protection
 
-1. **Prevention:** Stack canaries (`0xDEADBEEF x 4`) painted at the bottom of every task stack
-2. **Detection:** SysTick ISR checks one task's canaries per tick (round-robin)
-3. **Diagnosis:** Logs fault record (tick, PC, LR, task ID) and KTrace event
-4. **Recovery:** Terminates faulting task, re-initializes its stack, restarts from entry point if marked restartable
-5. **HardFault path:** Assembly wrapper extracts the exception frame (MSP/PSP), C handler logs diagnostics and redirects to the recovery stub
+Stacks live in their own 2 KB-aligned array, outside the TCBs, so an overflow can no longer corrupt kernel scheduling state.
+
+```
+ stack_base + 0x000  +----------------------+  MPU region 7: no access, XN (32 B)
+                     |  guard               |
+ stack_base + 0x020  +----------------------+  <- stack_limit
+                     |  canaries x4         |  checked by the SysTick sweep
+ stack_base + 0x030  +----------------------+
+                     |  0xA5A5A5A5 fill ... |  high-water mark for `ps`
+                     |  live stack          |
+ stack_base + 0x800  +----------------------+  initial PSP
+```
+
+Overflow is detected by three independent layers: the MPU guard (on the first store), the PendSV stack-limit check (at the next switch), and the canary sweep (within 16 ticks).
+
+### Fault Containment and Restart
+
+All detectors funnel into one path:
+
+1. The detector records the fault (`fault` log + KTrace) and sets `t->fault_pending`.
+2. For a hardware fault from task context, the handler points PSP at a small trampoline frame, so the exception return never touches the broken stack, and pends PendSV.
+3. PendSV sees `fault_pending` and **does not save** the dead context.
+4. `os_schedule()` calls `fault_recover_task()`: a restartable task gets a freshly painted stack and a new frame at its entry point; any other task is terminated.
+
+A fault in handler mode (kernel code) is not recoverable and halts with a `[PANIC]` message.
 
 ### Priority Inheritance
 
-When a high-priority task blocks on a mutex held by a lower-priority task, the holder's priority is temporarily boosted to prevent unbounded priority inversion. Priority reverts on unlock.
+When a higher-priority task blocks on a mutex, the owner is boosted to the waiter's priority. On unlock, ownership passes directly to the highest-priority waiter, which inherits from any remaining waiters. Wait queues are priority-ordered, FIFO among equals.
 
 ### Memory Layout
 
 | Region | Address | Size |
 |:--|:--|:--|
-| Flash | `0x00000000` | 256 KB |
-| SRAM | `0x20000000` | 64 KB |
+| Flash | `0x00000000` | 256 KB (about 12 KB used) |
+| SRAM | `0x20000000` | 64 KB (about 55 KB used: 32 KB task stacks, 16 KB heap, 2 KB MSP stack) |
+
+`make` prints exact usage; the linker script fails the build if the MSP stack does not fit.
+
+### Limitations
+
+- **Large stack frames can step over the guard.** A single function frame larger than 32 bytes whose *first* store lands below the guard writes into the next stack down before any check fires. GCC's `-Wstack-usage=256` flags large frames at build time. ARMv8-M's `PSPLIM` removes this limit in hardware.
+- **No kernel-object cleanup on restart.** A task restarted while holding a mutex or waiting on a queue leaves that object inconsistent.
+- **All tasks run privileged.** The MPU currently guards stacks only. See the roadmap.
+- **QEMU timing is not cycle-accurate.** `make test` uses `-icount` so runs are deterministic; with the host clock (`--realtime`), Windows QEMU runs the guest clock noticeably slower than wall time.
+
+---
+
+## Testing
+
+`tests/qemu_run.py` boots the image, waits for specific output (it never sleeps a fixed time), and drives the shell. It runs all commands, injects all three fault kinds, waits for the system to keep producing output, reboots, and then asserts 22 properties of the transcript. Examples: aligned `ps` columns, `MPU stack guard hit`, three restarts, a real PC for the UDF fault, no `[PANIC]`, no raw `%`-specifiers.
+
+```bash
+make test                               # deterministic (-icount), ~2 s
+python3 tests/qemu_run.py --realtime    # host clock
+python3 tests/qemu_run.py               # just print the transcript
+```
 
 ---
 
@@ -297,15 +341,12 @@ When a high-priority task blocks on a mutex held by a lower-priority task, the h
 make debug    # starts QEMU paused + GDB
 ```
 
-Useful GDB commands:
-
 ```gdb
 break PendSV_Handler            # context switch
-break HardFault_Handler_C       # fault recovery
+break fault_handler_c           # any HardFault/MemManage/BusFault/UsageFault
 print current_task->name        # running task
-print current_task->run_ticks   # CPU time
-x/4x &task_pool[0].stack[0]    # stack canaries
-watch current_task              # break on switch
+print current_task->run_us      # CPU time (us)
+x/12x current_task->stack_base  # guard + canaries
 ```
 
 ---
@@ -317,13 +358,28 @@ All tunables live in [`include/os_config.h`](include/os_config.h):
 | Define | Default | Description |
 |:--|:--|:--|
 | `MAX_TASKS` | 16 | Maximum concurrent tasks |
-| `MAX_PRIORITY_LEVELS` | 8 | Priority levels (0 = lowest) |
+| `MAX_PRIORITY_LEVELS` | 8 | Priority levels (0 = lowest, max 32) |
 | `STACK_SIZE` | 512 words | Per-task stack (2 KB) |
 | `HEAP_SIZE` | 16 KB | Dynamic memory pool |
 | `SYSTICK_FREQ_HZ` | 1000 | Tick rate (1 ms) |
+| `CPU_FREQ_HZ` | 50 MHz | Core clock (PLL configured in `startup.c`) |
 | `TRACE_BUF_SIZE` | 256 | KTrace ring buffer entries |
-| `STACK_CANARY` | `0xDEADBEEF` | Canary word value |
-| `STACK_CANARY_WORDS` | 4 | Canary words per task |
+| `STACK_GUARD_WORDS` | 8 | MPU guard size (32 B, the minimum region) |
+| `STACK_CANARY_WORDS` | 4 | Canary words above the guard |
+
+---
+
+## Roadmap
+
+Following the compartmentalization blueprint (OPEC-style isolation on QEMU's MPU):
+
+- [x] Phase 0 -- reproducible QEMU harness and CI
+- [x] Phase 2 (part) -- stacks moved out of TCBs, 2 KB aligned, MPU stack guards
+- [x] Phase 3 -- MemManage/BusFault/UsageFault wired into contained recovery
+- [ ] Phase 1 -- unprivileged tasks + SVC system-call layer
+- [ ] Phase 2 (rest) -- per-task stack / data / peripheral regions
+- [ ] Kernel-object cleanup on restart (release held mutexes, unlink from wait queues)
+- [ ] Blocking calls with timeouts; delta-list delay queue (O(1) tick)
 
 ---
 

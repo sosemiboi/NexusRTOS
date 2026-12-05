@@ -79,7 +79,7 @@ uint32_t mutex_release_all(tcb_t *t) {
 
 /* ---- Public API ---------------------------------------------------- */
 
-int mutex_lock_timeout(mutex_t *m, uint32_t timeout) {
+int mutex_acquire(mutex_t *m, uint32_t timeout) {
     uint32_t key = irq_save();
     tcb_t *self = os_get_current_task();
 
@@ -107,9 +107,16 @@ int mutex_lock_timeout(mutex_t *m, uint32_t timeout) {
     os_block_current_timeout(&m->wait_queue, timeout);
     irq_restore(key);
     trigger_pendsv();
-    /* Resumed: either unlock handed ownership to us, or the timeout fired
+    return OS_BLOCKED;
+}
+
+int mutex_lock_timeout(mutex_t *m, uint32_t timeout) {
+    int r = mutex_acquire(m, timeout);
+    /* Woken: either unlock handed ownership to us, or the timeout fired
      * (os_wait_expired removed us and dropped the owner's boost). */
-    return self->timed_out ? OS_ERR_TIMEOUT : OS_OK;
+    if (r == OS_BLOCKED)
+        r = os_get_current_task()->timed_out ? OS_ERR_TIMEOUT : OS_OK;
+    return r;
 }
 
 void mutex_lock(mutex_t *m) {

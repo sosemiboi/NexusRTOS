@@ -32,6 +32,9 @@ C_SRCS  = src/startup.c   \
           src/msgqueue.c   \
           src/heap.c       \
           src/uart.c       \
+          src/fmt.c        \
+          src/syscall.c    \
+          src/libnexus.c   \
           src/shell.c      \
           src/ktrace.c     \
           src/fault.c      \

@@ -7,9 +7,9 @@
 #define OS_CONFIG_H
 
 #define NEXUS_VERSION_MAJOR 1
-#define NEXUS_VERSION_MINOR 2
+#define NEXUS_VERSION_MINOR 3
 #define NEXUS_VERSION_PATCH 0
-#define NEXUS_VERSION_STR   "1.2.0"
+#define NEXUS_VERSION_STR   "1.3.0"
 
 #define MAX_TASKS           16
 #define MAX_PRIORITY_LEVELS 8       /* must be <= 32 (ready bitmap) */

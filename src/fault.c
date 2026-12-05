@@ -59,6 +59,7 @@ const char *fault_type_name(uint8_t type) {
     case FAULT_BUS:    return "BUS";
     case FAULT_USAGE:  return "USAGE";
     case FAULT_HARD:   return "HARD";
+    case FAULT_SYSCALL: return "SYSCALL";
     }
     return "?";
 }
@@ -226,6 +227,10 @@ void fault_handler_c(uint32_t *frame, uint32_t exc_return) {
         uart_printf("[FAULT] PC=0x%08x addr=0x%08x CFSR=0x%08x\r\n",
                     pc, addr, cfsr);
 
+    /* The dead context may have been unprivileged; the trampoline and
+     * PendSV must not inherit that. */
+    __set_CONTROL(__get_CONTROL() & ~1u);
+
     /* Divert the exception return onto the trampoline stack: its frame
      * resumes at a stub that just waits for PendSV.  PendSV sees
      * fault_pending, skips the save, and os_schedule recovers the task. */
@@ -238,6 +243,21 @@ void fault_handler_c(uint32_t *frame, uint32_t exc_return) {
     f[7] = 0x01000000u;                             /* xPSR (Thumb)   */
     __set_PSP((uint32_t)f);
 
+    trigger_pendsv();
+}
+
+/* ---- System-call argument violations ------------------------------- */
+
+/* Called from the SVC handler (IRQs effectively blocked: SVC has the
+ * highest configurable priority).  The task's stack is intact, so no
+ * trampoline is needed: PendSV runs as soon as the SVC returns, skips the
+ * save and os_schedule recovers the task like any other fault. */
+void fault_syscall(tcb_t *t, uint32_t num, uint32_t addr, const char *why) {
+    ktrace_log(EVT_FAULT, t->id, (uint16_t)num);
+    record_fault(t->id, FAULT_SYSCALL, 0, addr, 0);
+    uart_printf("\r\n[FAULT] SYSCALL fault in task '%s' (id=%u): svc #%u "
+                "rejected, %s (0x%08x)\r\n", t->name, t->id, num, why, addr);
+    t->fault_pending = FAULT_SYSCALL;
     trigger_pendsv();
 }
 

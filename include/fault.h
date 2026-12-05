@@ -19,6 +19,7 @@ enum {
     FAULT_BUS    = 3,
     FAULT_USAGE  = 4,   /* undefined instr, div-by-zero, ...    */
     FAULT_HARD   = 5,
+    FAULT_SYSCALL = 6,  /* bad system-call argument from a user task */
 };
 
 typedef struct {
@@ -38,5 +39,7 @@ uint32_t    fault_total(void);
 const char *fault_type_name(uint8_t type);
 
 void fault_handler_c(uint32_t *frame, uint32_t exc_return);
+/* From the SVC handler: reject the call and recover the task. */
+void fault_syscall(tcb_t *t, uint32_t num, uint32_t addr, const char *why);
 
 #endif

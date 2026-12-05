@@ -23,6 +23,10 @@ void mutex_lock(mutex_t *m);
 int  mutex_lock_timeout(mutex_t *m, uint32_t timeout);
 int  mutex_unlock(mutex_t *m);   /* OS_ERR_NOT_OWNER if not the owner */
 
+/* Kernel internal: one attempt; OS_OK, OS_ERR_TIMEOUT or OS_BLOCKED.
+ * After OS_BLOCKED the outcome is in current_task->timed_out. */
+int      mutex_acquire(mutex_t *m, uint32_t timeout);
+
 /* Kernel internals (IRQs masked). */
 void     mutex_update_owner_priority(tcb_t *owner);
 uint32_t mutex_release_all(tcb_t *t);   /* returns how many were held */

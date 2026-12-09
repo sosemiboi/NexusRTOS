@@ -7,12 +7,14 @@
 #include "scheduler.h"
 #include "cortex_m3.h"
 #include "ktrace.h"
+#include "syscall.h"
 #include <stddef.h>
 
 /* context_switch.s hard-codes these offsets. */
 _Static_assert(offsetof(tcb_t, stack_ptr)     == 0, "PendSV: stack_ptr @0");
 _Static_assert(offsetof(tcb_t, stack_limit)   == 4, "PendSV: stack_limit @4");
 _Static_assert(offsetof(tcb_t, fault_pending) == 8, "PendSV: fault_pending @8");
+_Static_assert(offsetof(tcb_t, unpriv)        == 9, "PendSV: unpriv @9");
 
 /*
  * Stacks live outside the TCBs, so an overflow can no longer run into
@@ -47,7 +49,10 @@ void os_task_reset_stack(tcb_t *t) {
     /* Hardware-saved exception frame (high addr -> low addr) */
     *(--sp) = 0x01000000u;                          /* xPSR: Thumb bit   */
     *(--sp) = (uint32_t)t->entry_func & ~1u;        /* PC (bit0 clear)   */
-    *(--sp) = (uint32_t)task_return_handler;        /* LR                */
+    /* LR: where the task goes if its function returns.  A user task
+     * cannot call kernel code directly, so it exits via SYS_EXIT. */
+    *(--sp) = t->unpriv ? (uint32_t)sys_exit
+                        : (uint32_t)task_return_handler;
     *(--sp) = 0;                                    /* R12               */
     *(--sp) = 0;                                    /* R3                */
     *(--sp) = 0;                                    /* R2                */
@@ -86,8 +91,8 @@ static void str_copy(char *dst, const char *src, int max) {
 
 /* ---- Public API ---------------------------------------------------- */
 
-int os_task_create(task_func_t func, void *arg, uint8_t priority,
-                   const char *name) {
+static int task_create(task_func_t func, void *arg, uint8_t priority,
+                       const char *name, uint8_t unpriv) {
     if (priority >= MAX_PRIORITY_LEVELS || func == NULL)
         return -1;
 
@@ -119,6 +124,8 @@ int os_task_create(task_func_t func, void *arg, uint8_t priority,
     tcb->entry_func     = func;
     tcb->entry_arg      = arg;
     tcb->restartable    = 0;
+    tcb->unpriv         = unpriv;
+    tcb->prio_peak      = priority;
     tcb->fault_pending  = 0;
     tcb->run_us         = 0;
     tcb->last_in_us     = 0;
@@ -176,6 +183,16 @@ void os_task_delete(uint8_t task_id) {
 
     if (tcb == os_get_current_task())
         trigger_pendsv();
+}
+
+int os_task_create(task_func_t func, void *arg, uint8_t priority,
+                   const char *name) {
+    return task_create(func, arg, priority, name, 0);
+}
+
+int os_task_create_user(task_func_t func, void *arg, uint8_t priority,
+                        const char *name) {
+    return task_create(func, arg, priority, name, 1);
 }
 
 tcb_t *os_task_get(uint8_t id) {

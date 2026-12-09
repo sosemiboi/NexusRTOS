@@ -59,19 +59,21 @@ const char *fault_type_name(uint8_t type) {
     case FAULT_BUS:    return "BUS";
     case FAULT_USAGE:  return "USAGE";
     case FAULT_HARD:   return "HARD";
+    case FAULT_SYSCALL: return "SYSCALL";
     }
     return "?";
 }
 
 static void record_fault(uint8_t task_id, uint8_t type, uint32_t pc,
-                         uint32_t addr, uint32_t cfsr) {
+                         uint32_t addr, uint32_t cfsr, uint8_t flags) {
     fault_record_t *r = &fault_log[fault_head];
     r->tick    = os_get_ticks();
-    r->pc      = pc;
-    r->addr    = addr;
+    r->pc      = (flags & FREC_PC_VALID) ? pc : 0;
+    r->addr    = (flags & FREC_ADDR_VALID) ? addr : 0;
     r->cfsr    = cfsr;
     r->task_id = task_id;
     r->type    = type;
+    r->flags   = flags;
     fault_head = (fault_head + 1) % FAULT_LOG_SIZE;
     if (fault_count < FAULT_LOG_SIZE)
         fault_count++;
@@ -118,7 +120,7 @@ void fault_check_canary(uint8_t task_idx) {
         if (t->stack_base[i] != STACK_CANARY) {
             ktrace_log(EVT_STACK_OVF, t->id, 0);
             record_fault(t->id, FAULT_STKOVF, 0,
-                         (uint32_t)&t->stack_base[i], 0);
+                         (uint32_t)&t->stack_base[i], 0, FREC_ADDR_VALID);
             uart_printf("\r\n[FAULT] stack canary smashed: task '%s' "
                         "(id=%u)\r\n", t->name, t->id);
 
@@ -200,9 +202,12 @@ void fault_handler_c(uint32_t *frame, uint32_t exc_return) {
     else if (cfsr & 0xFFFF0000u) type = FAULT_USAGE;
     else                         type = FAULT_HARD;
 
-    uint32_t addr = lr;
-    if (type == FAULT_MPU && (cfsr & CFSR_MMARVALID)) addr = mmfar;
-    if (type == FAULT_BUS && (cfsr & CFSR_BFARVALID)) addr = bfar;
+    /* Only MemManage and BusFault can report a data address, and only
+     * when the matching VALID bit is set. */
+    uint32_t addr = 0;
+    uint8_t  flags = frame_ok ? FREC_PC_VALID : 0;
+    if (type == FAULT_MPU && (cfsr & CFSR_MMARVALID)) { addr = mmfar; flags |= FREC_ADDR_VALID; }
+    if (type == FAULT_BUS && (cfsr & CFSR_BFARVALID)) { addr = bfar;  flags |= FREC_ADDR_VALID; }
 
     /* A MemManage inside the guard (or while stacking) is a stack overflow
      * caught by the MPU on the very first offending store. */
@@ -212,9 +217,10 @@ void fault_handler_c(uint32_t *frame, uint32_t exc_return) {
         ((cfsr & CFSR_MSTKERR) ||
          ((cfsr & CFSR_MMARVALID) && mmfar >= g_lo && mmfar < g_hi));
 
+    /* trace EXTRA: low half of the data address, else of the PC */
     ktrace_log(type == FAULT_MPU ? EVT_MPU_FAULT : EVT_FAULT, t->id,
-               (uint16_t)(addr & 0xFFFF));
-    record_fault(t->id, type, pc, addr, cfsr);
+               (uint16_t)(((flags & FREC_ADDR_VALID) ? addr : pc) & 0xFFFF));
+    record_fault(t->id, type, pc, addr, cfsr, flags);
 
     uart_printf("\r\n[FAULT] %s fault in task '%s' (id=%u): %s\r\n",
                 fault_type_name(type), t->name, t->id, cfsr_reason(cfsr));
@@ -222,9 +228,19 @@ void fault_handler_c(uint32_t *frame, uint32_t exc_return) {
         uart_printf("[FAULT] MPU stack guard hit at 0x%08x "
                     "(guard 0x%08x-0x%08x)\r\n",
                     mmfar, g_lo, g_hi - 1);
-    else
+    else if (flags & FREC_ADDR_VALID)
         uart_printf("[FAULT] PC=0x%08x addr=0x%08x CFSR=0x%08x\r\n",
                     pc, addr, cfsr);
+    else if (frame_ok)   /* no data address (UsageFault etc.): show the caller */
+        uart_printf("[FAULT] PC=0x%08x LR=0x%08x CFSR=0x%08x\r\n",
+                    pc, lr, cfsr);
+    else
+        uart_printf("[FAULT] PC unknown (exception frame unreadable) "
+                    "CFSR=0x%08x\r\n", cfsr);
+
+    /* The dead context may have been unprivileged; the trampoline and
+     * PendSV must not inherit that. */
+    __set_CONTROL(__get_CONTROL() & ~1u);
 
     /* Divert the exception return onto the trampoline stack: its frame
      * resumes at a stub that just waits for PendSV.  PendSV sees
@@ -238,6 +254,21 @@ void fault_handler_c(uint32_t *frame, uint32_t exc_return) {
     f[7] = 0x01000000u;                             /* xPSR (Thumb)   */
     __set_PSP((uint32_t)f);
 
+    trigger_pendsv();
+}
+
+/* ---- System-call argument violations ------------------------------- */
+
+/* Called from the SVC handler (IRQs effectively blocked: SVC has the
+ * highest configurable priority).  The task's stack is intact, so no
+ * trampoline is needed: PendSV runs as soon as the SVC returns, skips the
+ * save and os_schedule recovers the task like any other fault. */
+void fault_syscall(tcb_t *t, uint32_t num, uint32_t addr, const char *why) {
+    ktrace_log(EVT_FAULT, t->id, (uint16_t)num);
+    record_fault(t->id, FAULT_SYSCALL, 0, addr, 0, FREC_ADDR_VALID);
+    uart_printf("\r\n[FAULT] SYSCALL fault in task '%s' (id=%u): svc #%u "
+                "rejected, %s (0x%08x)\r\n", t->name, t->id, num, why, addr);
+    t->fault_pending = FAULT_SYSCALL;
     trigger_pendsv();
 }
 
@@ -255,11 +286,15 @@ void fault_dump(void) {
     uint32_t start = (fault_count >= FAULT_LOG_SIZE) ? fault_head : 0;
     for (uint32_t i = 0; i < fault_count; i++) {
         const fault_record_t *r = &fault_log[(start + i) % FAULT_LOG_SIZE];
-        uart_printf("%-8u  %-7s  %3u  0x%08x  0x%08x  0x%08x\r\n",
-                    r->tick, fault_type_name(r->type), r->task_id,
-                    r->pc, r->addr, r->cfsr);
+        uart_printf("%-8u  %-7s  %3u  ", r->tick, fault_type_name(r->type),
+                    r->task_id);
+        if (r->flags & FREC_PC_VALID) uart_printf("0x%08x  ", r->pc);
+        else                          uart_puts("-           ");
+        if (r->flags & FREC_ADDR_VALID) uart_printf("0x%08x  ", r->addr);
+        else                            uart_puts("-           ");
+        uart_printf("0x%08x\r\n", r->cfsr);
     }
-    uart_printf("(%u faults recorded)\r\n", fault_count);
+    uart_printf("(%u faults recorded; '-' = not reported by the CPU)\r\n", fault_count);
 }
 
 uint32_t fault_total(void) {

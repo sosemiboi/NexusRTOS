@@ -136,6 +136,17 @@ static inline uint32_t __get_PSP(void) {
     return val;
 }
 
+/* CONTROL.nPRIV (bit 0): 1 = thread mode runs unprivileged. */
+static inline uint32_t __get_CONTROL(void) {
+    uint32_t val;
+    __asm volatile ("MRS %0, control" : "=r"(val));
+    return val;
+}
+
+static inline void __set_CONTROL(uint32_t val) {
+    __asm volatile ("MSR control, %0\n\tisb" :: "r"(val) : "memory");
+}
+
 static inline uint32_t __get_IPSR(void) {
     uint32_t val;
     __asm volatile ("MRS %0, ipsr" : "=r"(val));

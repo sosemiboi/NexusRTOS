@@ -157,6 +157,8 @@ uint32_t os_task_detach(tcb_t *t) {
 }
 
 void os_task_set_priority(tcb_t *t, uint8_t prio) {
+    if (prio > t->prio_peak)
+        t->prio_peak = prio;
     if (t->priority == prio)
         return;
     if (t->state == TASK_READY) {
@@ -196,7 +198,7 @@ void os_schedule(void) {
     if (prev != next)
         ktrace_log(EVT_TASK_SWITCH, next->id, prev ? prev->id : 0xFF);
 
-    mpu_set_stack_guard(next->stack_base);
+    mpu_set_task_regions(next);
 }
 
 /* ---- Init / Start -------------------------------------------------- */

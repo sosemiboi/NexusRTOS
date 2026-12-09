@@ -82,8 +82,14 @@ void ktrace_dump(uint32_t max_events, uint32_t type_mask) {
         trace_event_t e = trace_buf[i];
         if (!(type_mask & (1u << e.type)))
             continue;
-        uart_printf("%-8u  %-8s  %-14s  %u\r\n", e.timestamp,
-                    evt_name(e.type), task_name(e.task_id), e.extra);
+        uart_printf("%-8u  %-8s  %-14s  ", e.timestamp,
+                    evt_name(e.type), task_name(e.task_id));
+        if (e.type == EVT_MPU_FAULT || e.type == EVT_FAULT)
+            uart_printf("0x%04x\r\n", e.extra);          /* address bits */
+        else if (e.type == EVT_MUTEX_RELEASE && e.extra == 0xFF)
+            uart_puts("-\r\n");                          /* no waiter took it */
+        else
+            uart_printf("%u\r\n", e.extra);
         n++;
     }
     uart_printf("(%u events buffered, showing %u)\r\n", total, shown);

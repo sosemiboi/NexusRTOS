@@ -7,14 +7,18 @@
 #define MPU_H
 
 #include <stdint.h>
+#include "task.h"
 
-/* The stack guard uses the highest region so it wins over any future
- * per-task regions that overlap it (PMSAv7: higher number has priority). */
+/* Higher region numbers win where regions overlap, so the guard (7) cuts
+ * its 32 bytes out of the task's stack region (4). */
+#define MPU_FLASH_REGION 0
+#define MPU_STACK_REGION 4
 #define MPU_GUARD_REGION 7
 
 void mpu_init(void);
 int  mpu_available(void);
-void mpu_set_stack_guard(const uint32_t *stack_base);
+/* Called on every context switch: stack + guard of the incoming task. */
+void mpu_set_task_regions(const tcb_t *t);
 void mpu_dump(void);
 
 #endif

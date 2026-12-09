@@ -13,7 +13,16 @@ void sem_init(semaphore_t *s, int32_t initial_count) {
     s->wait_queue = NULL;
 }
 
-int sem_wait_timeout(semaphore_t *s, uint32_t timeout) {
+/*
+ * One attempt: take a unit, fail (OS_NO_WAIT), or put the caller to sleep
+ * and return OS_BLOCKED.  When this runs in thread mode the switch happens
+ * inside trigger_pendsv(), so the caller has already been woken when it
+ * sees OS_BLOCKED.  From the SVC handler the switch happens right after
+ * the SVC returns, and the user task asks for the outcome afterwards
+ * (SYS_WAIT_RESULT).  sem_post hands the unit over directly, so a wake-up
+ * that is not a timeout always means success.
+ */
+int sem_take(semaphore_t *s, uint32_t timeout) {
     uint32_t key = irq_save();
 
     if (s->count > 0) {
@@ -26,13 +35,17 @@ int sem_wait_timeout(semaphore_t *s, uint32_t timeout) {
         return OS_ERR_TIMEOUT;
     }
 
-    /* Block; sem_post hands the unit to us directly (no count change),
-     * or SysTick takes us off the queue when the timeout expires. */
-    tcb_t *self = os_get_current_task();
     os_block_current_timeout(&s->wait_queue, timeout);
     irq_restore(key);
     trigger_pendsv();
-    return self->timed_out ? OS_ERR_TIMEOUT : OS_OK;
+    return OS_BLOCKED;
+}
+
+int sem_wait_timeout(semaphore_t *s, uint32_t timeout) {
+    int r = sem_take(s, timeout);
+    if (r == OS_BLOCKED)
+        r = os_get_current_task()->timed_out ? OS_ERR_TIMEOUT : OS_OK;
+    return r;
 }
 
 void sem_wait(semaphore_t *s) {

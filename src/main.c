@@ -1,6 +1,12 @@
 /*
  * NexusRTOS - Real-Time Operating System for ARM Cortex-M
  * Copyright (c) 2026 - MIT License (see LICENSE)
+ *
+ * Demo application.  The shell (and idle) run privileged; every other task
+ * runs unprivileged: the MPU limits it to its own stack plus read-only
+ * flash, and it reaches the kernel only through sys_* calls (syscall.h).
+ * The kernel objects the tasks share are declared KOBJ_* so the syscall
+ * layer can verify every pointer a task passes in.
  */
 
 #include "os_config.h"
@@ -12,28 +18,31 @@
 #include "mutex.h"
 #include "semaphore.h"
 #include "msgqueue.h"
-#include "heap.h"
-#include "sysclock.h"
+#include "syscall.h"
 #include "mpu.h"
 #include <stddef.h>
 
-/* ---- Shared resources for the demo --------------------------------- */
-static mutex_t     print_mutex;
-static msgqueue_t  demo_mq;
-static uint8_t     mq_buf[MQ_MAX_MSGS * MQ_MSG_SIZE];
-mutex_t            demo_lock;          /* used by the shell's `ipc` test */
-volatile uint8_t   stress_peak_prio;
+/* ---- Shared kernel objects ----------------------------------------- */
+KOBJ_MUTEX static mutex_t print_mutex;
+KOBJ_MUTEX mutex_t        demo_lock;     /* used by the shell's `ipc` test */
+KOBJ_MQ    static msgqueue_t demo_mq;
+KOBJ_MQ    msgqueue_t     stress_ctl;    /* shell -> stress commands      */
 
-/* ---- Demo tasks ---------------------------------------------------- */
+/* Queue storage is kernel memory too: tasks never see it, the kernel
+ * copies messages in and out of their stacks. */
+static uint8_t  mq_buf[MQ_MAX_MSGS * MQ_MSG_SIZE];
+static uint32_t ctl_buf[4];
+
+/* ---- Demo tasks (all unprivileged) --------------------------------- */
 
 static void heartbeat_task(void *arg) {
     (void)arg;
     uint32_t count = 0;
     while (1) {
-        mutex_lock(&print_mutex);
-        uart_printf("[heartbeat] tick %u\r\n", count++);
-        mutex_unlock(&print_mutex);
-        os_task_delay(1000);
+        sys_mutex_lock(&print_mutex, OS_WAIT_FOREVER);
+        sys_printf("[heartbeat] tick %u\r\n", count++);
+        sys_mutex_unlock(&print_mutex);
+        sys_delay(1000);
     }
 }
 
@@ -53,14 +62,14 @@ static void producer_task(void *arg) {
         while (n--) msg[i++] = num[n];
         msg[i] = '\0';
 
-        mq_send(&demo_mq, msg);
+        sys_mq_send(&demo_mq, msg, OS_WAIT_FOREVER);
 
-        mutex_lock(&print_mutex);
-        uart_printf("[producer ] sent: %s\r\n", msg);
-        mutex_unlock(&print_mutex);
+        sys_mutex_lock(&print_mutex, OS_WAIT_FOREVER);
+        sys_printf("[producer ] sent: %s\r\n", msg);
+        sys_mutex_unlock(&print_mutex);
 
         seq++;
-        os_task_delay(800);
+        sys_delay(800);
     }
 }
 
@@ -68,25 +77,25 @@ static void consumer_task(void *arg) {
     (void)arg;
     while (1) {
         char msg[MQ_MSG_SIZE];
-        mq_recv(&demo_mq, msg);
+        sys_mq_recv(&demo_mq, msg, OS_WAIT_FOREVER);
 
-        mutex_lock(&print_mutex);
-        uart_printf("[consumer ] recv: %s\r\n", msg);
-        mutex_unlock(&print_mutex);
+        sys_mutex_lock(&print_mutex, OS_WAIT_FOREVER);
+        sys_printf("[consumer ] recv: %s\r\n", msg);
+        sys_mutex_unlock(&print_mutex);
 
-        os_task_delay(1200);
+        sys_delay(1200);
     }
 }
 
 static void stats_task(void *arg) {
     (void)arg;
     while (1) {
-        os_task_delay(5000);
-        mutex_lock(&print_mutex);
-        uart_printf("[stats    ] tasks=%u  heap=%u/%u  ticks=%u\r\n",
-                    os_task_count(), os_heap_used(), (unsigned)HEAP_SIZE,
-                    os_get_ticks());
-        mutex_unlock(&print_mutex);
+        sys_delay(5000);
+        sys_mutex_lock(&print_mutex, OS_WAIT_FOREVER);
+        sys_printf("[stats    ] tasks=%u  heap=%u/%u  ticks=%u\r\n",
+                   sys_stat(STAT_TASKS), sys_stat(STAT_HEAP_USED),
+                   (unsigned)HEAP_SIZE, sys_stat(STAT_TICKS));
+        sys_mutex_unlock(&print_mutex);
     }
 }
 
@@ -105,16 +114,21 @@ static uint32_t __attribute__((noinline)) recurse(uint32_t depth) {
     return recurse(depth + 1) + pad[0];
 }
 
+/* Sleeps on its command queue; the shell's `crash` and `ipc` commands
+ * tell it to misbehave in one of several ways. */
 static void stress_task(void *arg) {
     (void)arg;
-    tcb_t *self = os_get_current_task();
-
-    mutex_lock(&print_mutex);
-    uart_printf("[stress   ] online (restarts=%u)\r\n", self->fault_count);
-    mutex_unlock(&print_mutex);
+    sys_mutex_lock(&print_mutex, OS_WAIT_FOREVER);
+    sys_printf("[stress   ] online (restarts=%u)\r\n",
+               sys_stat(STAT_SELF_FAULTS));
+    sys_mutex_unlock(&print_mutex);
 
     while (1) {
-        switch (shell_get_crash_trigger()) {
+        uint32_t cmd;
+        if (sys_mq_recv(&stress_ctl, &cmd, OS_WAIT_FOREVER) != OS_OK)
+            continue;
+
+        switch (cmd) {
         case CRASH_STACK:
             (void)recurse(0);
             break;
@@ -130,24 +144,31 @@ static void stress_task(void *arg) {
         case CRASH_LOCK:
             /* Die while holding the lock every printing task needs.  The
              * fault manager must free it, or the system deadlocks. */
-            mutex_lock(&print_mutex);
+            sys_mutex_lock(&print_mutex, OS_WAIT_FOREVER);
             __asm volatile ("udf #0");
             break;
+        case CRASH_WILD:
+            /* Stray pointer into kernel memory: overwrite the owner field
+             * of a mutex.  A privileged task would corrupt the kernel. */
+            *(tcb_t * volatile *)&print_mutex.owner = (tcb_t *)0xBADC0DEu;
+            break;
+        case CRASH_PERIPH:
+            /* Drive the UART directly instead of through the kernel. */
+            UART0_DR = '!';
+            break;
+        case CRASH_SVC:
+            /* Ask the kernel to print kernel memory on our behalf. */
+            (void)sys_write((const char *)&print_mutex, sizeof(mutex_t));
+            break;
         case STRESS_HOLD:
-            /* Hold demo_lock for 300 ms and record the highest priority
-             * we get boosted to while the shell waits for it. */
-            mutex_lock(&demo_lock);
-            for (int i = 0; i < 30; i++) {
-                if (self->priority > stress_peak_prio)
-                    stress_peak_prio = self->priority;
-                os_task_delay(10);
-            }
-            mutex_unlock(&demo_lock);
+            /* Hold demo_lock for 300 ms while the shell waits for it. */
+            sys_mutex_lock(&demo_lock, OS_WAIT_FOREVER);
+            sys_delay(300);
+            sys_mutex_unlock(&demo_lock);
             break;
         default:
             break;
         }
-        os_task_delay(100);
     }
 }
 
@@ -171,14 +192,15 @@ int main(void) {
     mutex_init(&print_mutex);
     mutex_init(&demo_lock);
     mq_init(&demo_mq, mq_buf, MQ_MSG_SIZE, MQ_MAX_MSGS);
+    mq_init(&stress_ctl, ctl_buf, sizeof(uint32_t), 4);
 
-    os_task_create(heartbeat_task, NULL, 2, "heartbeat");
-    os_task_create(producer_task,  NULL, 3, "producer");
-    os_task_create(consumer_task,  NULL, 3, "consumer");
-    os_task_create(stats_task,     NULL, 1, "stats");
-    os_task_create(shell_task,     NULL, 4, "shell");
+    os_task_create_user(heartbeat_task, NULL, 2, "heartbeat");
+    os_task_create_user(producer_task,  NULL, 3, "producer");
+    os_task_create_user(consumer_task,  NULL, 3, "consumer");
+    os_task_create_user(stats_task,     NULL, 1, "stats");
+    os_task_create(shell_task,          NULL, 4, "shell");
 
-    int stress_id = os_task_create(stress_task, NULL, 1, "stress");
+    int stress_id = os_task_create_user(stress_task, NULL, 1, "stress");
     if (stress_id >= 0)
         task_pool[stress_id].restartable = 1;
 
@@ -187,6 +209,8 @@ int main(void) {
     uart_puts(" [KTrace] Kernel event tracer active\r\n");
     uart_printf(" [Fault]  %s + PendSV stack-limit + canary sweep\r\n",
                 mpu_available() ? "MPU stack guards" : "(no MPU)");
+    uart_puts(" [Isolation] 5 user tasks (unprivileged, MPU-confined, SVC "
+              "syscalls); shell + idle privileged\r\n");
     uart_puts("\r\n");
 
     os_start();

@@ -22,13 +22,18 @@ enum {
     FAULT_SYSCALL = 6,  /* bad system-call argument from a user task */
 };
 
+/* fault_record_t.flags: which fields hold real values */
+#define FREC_PC_VALID    0x01u   /* stacked PC could be read */
+#define FREC_ADDR_VALID  0x02u   /* addr = faulting data address */
+
 typedef struct {
     uint32_t tick;
     uint32_t pc;
-    uint32_t addr;       /* MMFAR/BFAR if valid, else stacked LR */
+    uint32_t addr;       /* MMFAR/BFAR, or the rejected syscall pointer */
     uint32_t cfsr;
     uint8_t  task_id;
     uint8_t  type;
+    uint8_t  flags;      /* FREC_* */
 } fault_record_t;
 
 void        fault_init(void);

@@ -90,7 +90,7 @@ On Windows, if `python3` is not on `PATH`: `make test PYTHON=python`.
 Real output, captured by `tests/qemu_run.py`:
 
 ```
- v1.3.0 | ARM Cortex-M3 @ 50 MHz | MIT License
+ v1.3.1 | ARM Cortex-M3 @ 50 MHz | MIT License
  -----------------------------------------------
 
  Initializing kernel...
@@ -124,46 +124,46 @@ ID  NAME            GUARD (no access)        STACK TOP
 6   stress          0x20003800-0x2000381f  0x20004000
 
 nexus> crash
-Triggering stack overflow (recursion) on 'stress'...
+Injecting into 'stress': stack overflow (recursion)...
 [FAULT] MPU fault in task 'stress' (id=6): stacking hit MPU region
 [FAULT] MPU stack guard hit at 0x20003808 (guard 0x20003800-0x2000381f)
 [FAULT] task 'stress' auto-restarted (crash #1)
 [stress   ] online (restarts=1)
 
 nexus> crash udf
+Injecting into 'stress': undefined instruction...
 [FAULT] USAGE fault in task 'stress' (id=6): undefined instruction
-[FAULT] PC=0x00001f96 addr=0x00001f7d CFSR=0x00010000
+[FAULT] PC=0x00002a0e LR=0x00001731 CFSR=0x00010000
 [FAULT] task 'stress' auto-restarted (crash #2)
 [stress   ] online (restarts=2)
 
 nexus> crash div0
+Injecting into 'stress': divide-by-zero...
 [FAULT] USAGE fault in task 'stress' (id=6): divide by zero
-[FAULT] PC=0x00001f9e addr=0x00001f7d CFSR=0x02000000
+[FAULT] PC=0x000029fa LR=0x00001731 CFSR=0x02000000
 [FAULT] task 'stress' auto-restarted (crash #3)
 [stress   ] online (restarts=3)
 
 nexus> fault
 TICK      TYPE     TID  PC          ADDR        CFSR
 --------  -------  ---  ----------  ----------  ----------
-2300      MPU        6  0x00000000  0x20003808  0x00000092
-2600      USAGE      6  0x00001f96  0x00001f7d  0x00010000
-3000      USAGE      6  0x00001f9e  0x00001f7d  0x02000000
-(3 faults recorded)
+2216      MPU        6  -           0x20003808  0x00000092
+2451      USAGE      6  0x00002a0e  -           0x00010000
+2706      USAGE      6  0x000029fa  -           0x02000000
+(3 faults recorded; '-' = not reported by the CPU)
 
 nexus> trace faults
 TICK      EVENT     TASK            EXTRA
 --------  --------  --------------  -----
-2300      MPU_FLT   stress          14344
-2300      RESTART   stress          1
-2600      FAULT     stress          8061
-2600      RESTART   stress          2
-3000      FAULT     stress          8061
-3000      RESTART   stress          3
-
-[stats    ] tasks=7  heap=0/16384  ticks=5000
+2216      MPU_FLT   stress          0x3808
+2216      RESTART   stress          1
+2451      FAULT     stress          0x2a0e
+2451      RESTART   stress          2
+2706      FAULT     stress          0x29fa
+2706      RESTART   stress          3
 ```
 
-The MPU fault's PC is `0` on purpose: the exception-entry push itself hit the guard (`MSTKERR`), so there is no valid stacked frame to read.
+The fault log shows only what the CPU actually reported. A MemManage or BusFault comes with the faulting data address (`MMFAR`/`BFAR`); a UsageFault has none, so its live message shows the caller (`LR`) instead and the log prints `-`. The stack-overflow fault has no PC because the exception-entry push itself hit the guard (`MSTKERR`), so there is no stacked frame to read. In the trace, `EXTRA` for fault events is the low half of the data address (or of the PC).
 
 ---
 

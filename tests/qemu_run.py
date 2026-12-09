@@ -27,6 +27,13 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def kernel_version():
+    """NEXUS_VERSION_STR from include/os_config.h, so the banner check
+    follows the version instead of hard-coding it."""
+    cfg = open(os.path.join(HERE, "..", "include", "os_config.h")).read()
+    return re.search(r'NEXUS_VERSION_STR\s+"([^"]+)"', cfg).group(1)
 ROOT = os.path.dirname(HERE)
 PROMPT = "nexus> "
 
@@ -151,7 +158,7 @@ def scenario(t):
 
 CHECKS = [
     ("kernel boots",               r"Starting scheduler"),
-    ("shell banner",               r"NexusRTOS Shell v1\.3\.0"),
+    ("shell banner",               r"NexusRTOS Shell v" + re.escape(kernel_version())),
     ("heartbeat task runs",        r"\[heartbeat\] tick 2"),
     ("producer sends",             r"\[producer \] sent: msg#2"),
     ("consumer receives",          r"\[consumer \] recv: msg#1"),
@@ -162,7 +169,7 @@ CHECKS = [
     ("mpu: guard region listed",   r"Guard region 7: RBAR=0x2000"),
     ("MPU catches stack overflow", r"MPU stack guard hit at 0x2000"),
     ("UsageFault: undefined instr", r"USAGE fault in task 'stress'.*undefined"),
-    ("UsageFault: divide by zero", r"USAGE fault in task 'stress'.*divide by zero"),
+    ("UsageFault: divide by zero", r"USAGE fault in task 'stress'.*divide by zero\n\[FAULT\] PC=0x0000\w{4} LR=0x"),
     ("restart #7 from entry",      r"auto-restarted \(crash #7\)"),
     ("crash frees held mutex",     r"released 1 mutex held by 'stress'"),
     ("no deadlock after lock crash", r"crash #4\)[\s\S]*\[heartbeat\] tick"),
@@ -175,7 +182,7 @@ CHECKS = [
     ("mutex lock times out",       r"mutex lock  held,   50 ms : TIMEOUT after 5\d ms"),
     ("PI boost, dropped on timeout", r"'stress' 1 -> 4 while we waited, back to 1"),
     ("mutex handed over on unlock", r"mutex lock  held, 1000 ms : OK "),
-    ("fault log: 7 records",       r"\(7 faults recorded\)"),
+    ("fault log: 7 records",       r"\(7 faults recorded"),
     ("ps: app tasks run as user",  r"^1   heartbeat         2  \w+\s+\d+%\s+\d+\s+user$"),
     ("ps: shell stays privileged", r"^5   shell             4  \w+\s+\d+%\s+\d+\s+priv$"),
     ("mpu: flash region read-only", r"^Region 0: RBAR=0x00000000 .*read-only"),
@@ -189,7 +196,7 @@ CHECKS = [
     ("isolation: bad syscall pointer rejected",
      r"SYSCALL fault in task 'stress' \(id=6\): svc #3 rejected, buffer outside"),
 
-    ("fault log: UDF has real PC", r"USAGE\s+6\s+0x0000[0-9a-f]{4}(?<!0x00000000)"),
+    ("fault log: UDF has real PC", r"USAGE\s+6\s+0x0000[0-9a-f]{4}(?<!0x00000000)\s+-\s+0x00010000"),
     ("ps: stress shows 7 faults",  r"^6   stress            1  \w+\s+\d+%\s+7\s+user$"),
     ("trace: restart events",      r"RESTART\s+stress"),
     ("unknown cmd handled",        r"unknown command 'bogus'"),

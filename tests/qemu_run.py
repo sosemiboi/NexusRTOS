@@ -118,6 +118,9 @@ def scenario(t):
     # task that prints deadlocks (the heartbeat check below would hang).
     t.send("crash lock", wait_prompt=False)
     ok &= t.expect(r"online \(restarts=4\)", 15)
+    # Dump now: how many ticks pass while the harness types depends on the
+    # host's speed (-icount sleep=off), so later the 256-entry ring may wrap.
+    ok &= t.send("trace faults")
 
     # Isolation: an unprivileged task must not be able to write kernel
     # memory, touch system registers, or get the kernel to do either.
